@@ -228,7 +228,7 @@ check 'no default harness source declares playwright' no_browser_in_defaults
 # source (config/mcp-options.js:102-116 and 212-219) and the recording proof
 # (.local/recproof/proof.md). Never read from the files under test.
 # Interface frozen here:
-#   bin/ae-browser-rec chrome-devtools|playwright, ending in `exec npx ...`.
+#   bin/ae-browser-rec chrome-devtools|playwright, reaching the pinned npx server.
 #   root:       $HOME/.local/share/ae/recordings, mode 700; no symlink on the
 #               path from $HOME (exclusive) down to the root.
 #   launch dir: <root>/<UTC yyyymmddTHHMMSSZ>-<session>-<seat>-<pid>, mode 700.
@@ -252,6 +252,7 @@ cat >"$REC_FAKE/npx" <<'EOF'
 {
     printf 'umask=%s\n' "$(umask)"
     printf 'tmpdir=%s\n' "${TMPDIR-}"
+    printf 'discovery=%s\n' "${CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY-}"
     for rec_a in "$@"; do printf 'arg=%s\n' "$rec_a"; done
 } >"${REC_FAKE_OUT:?}"
 EOF
@@ -281,7 +282,7 @@ rec_run() { # rec_run <home> <out> <server...>: the test shell is the parent
     rr_out=$2
     shift 2
     env -u TMUX -u TMUX_PANE HOME="$rr_home" AE_HOME="$REC_AE" PATH="$REC_FAKE:$PATH" \
-        REC_FAKE_OUT="$rr_out" "$REC_WRAPPER" "$@" >/dev/null 2>&1
+        REC_FAKE_OUT="$rr_out" "$REC_WRAPPER" "$@" </dev/null >/dev/null 2>&1
 }
 rec_launch_dirs() { # matching launch dirs under <home>'s root, one per line
     find "$(rec_root "$1")" -mindepth 1 -maxdepth 1 -type d \
@@ -354,15 +355,17 @@ args = [l[4:] for l in lines if l.startswith("arg=")]
 env = dict(l.split("=", 1) for l in lines if not l.startswith("arg="))
 assert args[:2] == ["-y", "chrome-devtools-mcp@1.14.0"], args
 want = {"--browser-url=http://127.0.0.1:9222", "--no-usage-statistics",
-        "--no-performance-crux", "--screencast-fps=4", "--filesystem-root=" + d}
+        "--no-performance-crux", "--screencast-fps=4", "--filesystem-root=" + d,
+        "--page-id-routing", "--experimental-structured-content", "--no-experimental-screencast"}
 # Exactly these: no legacy ffmpeg recorder, no unrestricted paths, no second browser.
 assert sorted(args[2:]) == sorted(want), args
 # screencast_start without filePath writes under os.tmpdir() (tools/screencast.js:12-15).
 assert env["tmpdir"].rstrip("/") == d, env
+assert env["discovery"] == "1", env
 assert env["umask"].lstrip("0") == "77", env
 PY
 }
-check 'chrome-devtools runs 1.14.0 at 4 fps on :9222 with TMPDIR and --filesystem-root = launch dir, umask 077' rec_cd_argv
+check 'chrome-devtools pins routing, structured output and native 4 fps recording, with discovery disabled' rec_cd_argv
 
 # --- 14. playwright: pinned 0.0.84, isolated, WebM at 960x540 and 4 fps --------------
 
@@ -541,6 +544,7 @@ rec_json_spawns() { # spawn each server literally, no shell over the JSON
     H_JSON=$REC_BASE/home-json
     mkdir -p "$H_JSON/.local/bin"
     ln -sf "$REC_WRAPPER" "$H_JSON/.local/bin/ae-browser-rec"
+    ln -s "$ROOT/bin/ae-browser-rec-guard.mjs" "$H_JSON/.local/bin/ae-browser-rec-guard.mjs"
     "$PY" -I - "$REC_JSON" "$H_JSON" "$REC_FAKE" "$REC_BASE" "$REC_AE" <<'PY'
 import json, os, subprocess, sys
 src, home, fake, base, aehome = sys.argv[1:6]
@@ -577,9 +581,11 @@ j = links.get("~/.config/ae/browser-mcp-rec.json")
 assert isinstance(j, dict) and j.get("path") == "claude/browser-mcp-rec.json" and j.get("create") is True, j
 w = links.get("~/.local/bin/ae-browser-rec")
 assert path_of(w) == "bin/ae-browser-rec", w
+g = links.get("~/.local/bin/ae-browser-rec-guard.mjs")
+assert path_of(g) == "bin/ae-browser-rec-guard.mjs", g
 PY
 }
-check 'install.conf.yaml links the -rec JSON and the wrapper' rec_install_wiring
+check 'install.conf.yaml links the -rec JSON, wrapper and Chrome guard' rec_install_wiring
 # --- 21. base Playwright has a separate output root and no recording config -----
 
 H_BASE=$REC_BASE/home-playwright-base
@@ -617,6 +623,105 @@ check 'a base Playwright launch prunes a matching launch dir older than 14 days'
 check 'a base Playwright launch keeps a 13-day-old launch dir' test -d "$BASE_ROOT/$P_YOUNG"
 check 'base pruning keeps an old symlink' test -L "$BASE_ROOT/${P_OLD%-*}-333"
 check 'base pruning never follows symlinks' test -f "$REC_BASE/outside-target/precious"
+
+
+# --- 22. unanswered cancellations release capacity and keep typed IDs reserved --
+
+rec_cancelled_requests() (
+    mode=$1
+    home_dir=$REC_BASE/home-cancel-$mode
+    mkdir -p "$home_dir/bin" "$home_dir/peer"
+    cat >"$home_dir/bin/npx" <<'EOF'
+#!/bin/sh
+exec node "$FAKE_PEER" "$@"
+EOF
+    chmod 755 "$home_dir/bin/npx"
+    "$PY" -I - "$REC_WRAPPER" "$home_dir" "$ROOT/tests/browser-rec-guard/fake-peer.mjs" "$mode" <<'PY'
+import json, os, select, subprocess, sys, time
+from pathlib import Path
+
+wrapper, directory, peer, mode = sys.argv[1:]
+home = Path(directory)
+env = {k: v for k, v in os.environ.items() if k not in {"AE_HOME", "AE_SESSION", "TMUX_PANE"}}
+env.update(HOME=directory, PATH=os.pathsep.join([str(home / "bin"), env["PATH"]]),
+           AE_BROWSER_REC_TEST_URL="http://127.0.0.1:1", FAKE_PEER=peer,
+           FAKE_DIR=str(home / "peer"), FAKE_WRITE_ROOT=directory)
+
+def frame(**fields):
+    return json.dumps(dict(jsonrpc="2.0", **fields)) + "\n"
+
+def call(id, name, arguments=None, delay=0):
+    return frame(id=id, method="tools/call", params={"name": name,
+        "arguments": arguments or {}, "_meta": {"fakeDelayMs": delay}})
+
+def cancel(id):
+    return frame(method="notifications/cancelled", params={"requestId": id})
+
+with subprocess.Popen([wrapper, "chrome-devtools"], cwd=home, env=env, text=True,
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as guard:
+    replies = {}
+    buffer = b""
+
+    def read_until(id):
+        global buffer
+        deadline = time.monotonic() + 5
+        while id not in replies:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([guard.stdout], [], [], remaining)[0], f"no reply for {id}"
+            chunk = os.read(guard.stdout.fileno(), 65536)
+            assert chunk, guard.stderr.read()
+            *lines, buffer = (buffer + chunk).split(b"\n")
+            for response in map(json.loads, lines):
+                replies[response["id"]] = response
+        return replies[id]
+
+    try:
+        guard.stdin.write(frame(id=1, method="initialize", params={"protocolVersion": "2025-11-25",
+            "capabilities": {}, "clientInfo": {"name": "cancellation-test", "version": "1"}}))
+        guard.stdin.flush()
+        assert read_until(1)["result"]["protocolVersion"] == "2025-11-25"
+        guard.stdin.write(frame(method="notifications/initialized"))
+        if mode == "capacity":
+            payload = ''.join(call(id, "take_snapshot", {"pageId": 1}, 60000) + cancel(id)
+                              for id in range(100, 1130))
+        else:
+            guard.stdin.write(call(10, "select_page", {"pageId": 2}, 250) + cancel(10) +
+                              call(10, "new_page", {"url": "https://own.example/cancelled-id"}))
+            guard.stdin.flush()
+            deadline = time.monotonic() + 5
+            old_replied = False
+            while time.monotonic() < deadline and not old_replied:
+                logs = list((home / "peer").glob("peer-*.jsonl"))
+                if logs:
+                    old_replied = any(e.get("dir") == "out" and e.get("msg", {}).get("id") == 10
+                                      for e in map(json.loads, logs[0].read_text().splitlines()))
+                if not old_replied:
+                    time.sleep(.025)
+            assert old_replied, "the peer did not emit its late reply"
+            payload = ""
+        guard.stdin.write(payload + call(5000, "list_pages"))
+        guard.stdin.flush()
+        listing = read_until(5000)
+        assert "## Pages" in listing["result"]["content"][0]["text"], listing
+        if mode == "reuse":
+            assert "error" in replies[10], replies[10]
+            guard.stdin.write(call(11, "screencast_start", {"pageId": 2}))
+            guard.stdin.flush()
+            refusal = read_until(11)
+            assert refusal["result"]["isError"] is True, refusal
+            events = map(json.loads, next((home / "peer").glob("peer-*.jsonl")).read_text().splitlines())
+            forwarded = {e["msg"].get("params", {}).get("name") for e in events if e.get("dir") == "in"}
+            assert not {"new_page", "screencast_start"} & forwarded, forwarded
+        _, stderr = guard.communicate(timeout=10)
+        assert guard.returncode == 0, stderr
+    finally:
+        if guard.poll() is None:
+            guard.terminate()
+            guard.wait(timeout=6)
+PY
+)
+check 'the Chrome guard retains capacity after 1,030 unanswered cancellations' rec_cancelled_requests capacity
+check 'the Chrome guard refuses reuse of a cancelled ID and drops its late reply' rec_cancelled_requests reuse
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
