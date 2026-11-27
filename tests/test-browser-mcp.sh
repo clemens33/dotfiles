@@ -48,7 +48,7 @@ jq_true() { # jq_true <file> <filter...>
 
 # The pre-change definition of chrome-devtools, byte for byte as a value.
 CD_DEF='{"type":"stdio","command":"npx","args":["-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"],"env":{}}'
-PW_DEF='{"command":"npx","args":["-y","@playwright/mcp@0.0.84","--headless"],"env":{"DISPLAY":""}}'
+PW_DEF='{"command":"ae-browser-rec","args":["playwright-base"],"env":{"DISPLAY":""}}'
 # The same pin as a command array (opencode shape) and as TOML args (codex).
 CD_CMD='["npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"]'
 CD_ARGS='["-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"]'
@@ -69,7 +69,7 @@ check 'claude/browser-mcp.json holds exactly chrome-devtools and playwright' \
     jq_true "$OPTIN" '.mcpServers | keys == ["chrome-devtools", "playwright"]'
 check 'chrome-devtools in the opt-in file equals the pre-change definition' \
     jq_true "$OPTIN" --argjson want "$CD_DEF" '.mcpServers["chrome-devtools"] == $want'
-check 'playwright is pinned to @playwright/mcp@0.0.84, headless, with DISPLAY empty' \
+check 'base playwright selects the non-recording launcher mode with DISPLAY empty' \
     jq_true "$OPTIN" --argjson want "$PW_DEF" '.mcpServers.playwright == $want'
 no_latest() {
     ! grep -Fq '@latest' "$OPTIN"
@@ -529,7 +529,7 @@ check 'a symlinked ~/.local/share/ae is refused: no exec, nothing written throug
 check 'a symlinked recordings root is refused: no exec, no prune through it' \
     rec_refuses_link "$H_LNK2" "$REC_BASE/escape-root" "$REC_BASE/lnk2.out" 1
 
-# --- 20. the -rec JSON, the installer and the untouched base file ---------------------
+# --- 20. the -rec JSON and the installer ----------------------------------------
 
 check 'claude/browser-mcp-rec.json holds exactly chrome-devtools and playwright' \
     jq_true "$REC_JSON" 'keys == ["mcpServers"] and (.mcpServers | keys == ["chrome-devtools", "playwright"])'
@@ -580,10 +580,43 @@ assert path_of(w) == "bin/ae-browser-rec", w
 PY
 }
 check 'install.conf.yaml links the -rec JSON and the wrapper' rec_install_wiring
-rec_base_records_nothing() {
-    ! grep -Eq 'ae-browser-rec|recordVideo|screencast' "$OPTIN"
+# --- 21. base Playwright has a separate output root and no recording config -----
+
+H_BASE=$REC_BASE/home-playwright-base
+BASE_ROOT=$H_BASE/.local/share/ae/playwright-output
+BASE_OUT=$REC_BASE/playwright-base.out
+mkdir -p "$BASE_ROOT/$P_OLD" "$BASE_ROOT/$P_YOUNG"
+chmod 755 "$BASE_ROOT"
+ln -s "$REC_BASE/outside-target" "$BASE_ROOT/$P_OLD/escape"
+ln -s "$REC_BASE/outside-target" "$BASE_ROOT/${P_OLD%-*}-333"
+rec_run "$H_BASE" "$BASE_OUT" playwright-base || true
+
+base_pw_argv() {
+    "$PY" -I - "$BASE_OUT" "$BASE_ROOT" "$$" <<'PY'
+from pathlib import Path
+import re, sys
+
+out, root = map(Path, sys.argv[1:3])
+pid = sys.argv[3]
+lines = out.read_text().splitlines()
+args = [line[4:] for line in lines if line.startswith("arg=")]
+assert args[:4] == ["-y", "@playwright/mcp@0.0.84", "--headless", "--output-dir"], args
+assert len(args) == 5, args
+launch = Path(args[4])
+assert launch.parent == root, launch
+assert re.fullmatch(rf"[0-9]{{8}}T[0-9]{{6}}Z-fixsess-fixseat-{pid}", launch.name), launch
+assert root.stat().st_mode & 0o777 == 0o700
+assert launch.stat().st_mode & 0o777 == 0o700
+assert not list(launch.iterdir()), launch
+assert next(line[6:] for line in lines if line.startswith("umask=")).lstrip("0") == "77", lines
+PY
 }
-check 'the base opt-in file records nothing (no wrapper, no recordVideo, no screencast)' rec_base_records_nothing
+check 'base Playwright runs 0.0.84 headless with a private output dir and no recording config' base_pw_argv
+check 'base Playwright creates no recordings root' test ! -e "$(rec_root "$H_BASE")"
+check 'a base Playwright launch prunes a matching launch dir older than 14 days' test ! -e "$BASE_ROOT/$P_OLD"
+check 'a base Playwright launch keeps a 13-day-old launch dir' test -d "$BASE_ROOT/$P_YOUNG"
+check 'base pruning keeps an old symlink' test -L "$BASE_ROOT/${P_OLD%-*}-333"
+check 'base pruning never follows symlinks' test -f "$REC_BASE/outside-target/precious"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
