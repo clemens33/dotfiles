@@ -388,12 +388,17 @@ the Vela volume) and drop the `open-design` links from `install.conf.yaml`.
 and an `npx` registry check at every agent start). `./install` removes a stale
 user-level `chrome-devtools` from the three Claude homes, Muse, Copilot and
 Antigravity, and links `claude/browser-mcp.json` to
-`~/.config/ae/browser-mcp.json`. That file holds the pinned entries
+`~/.config/ae/browser-mcp.json`. That file pins Chrome DevTools at
 `chrome-devtools-mcp@1.8.0` (with `--no-usage-statistics --no-performance-crux`)
-and `@playwright/mcp@0.0.84`. Bump the pin in that file, in `codex/config.toml`,
-in `opencode/opencode.jsonc` and in the commands below together.
+and runs `@playwright/mcp@0.0.84` through `ae-browser-rec playwright-base`.
+Update the Chrome DevTools pin in that file, in `codex/config.toml`, in
+`opencode/opencode.jsonc` and in the commands below together.
 `chrome-devtools` needs Chrome with the DevTools port 9222 (`chrome-debug`);
 `playwright` launches its own browser.
+
+Playwright keeps automatically named artifacts out of Git workspaces in
+`~/.local/share/ae/playwright-output/<UTC>-<session>-<seat>-<pid>/` and prunes
+launch directories older than 14 days. Explicit filenames still resolve against the workspace.
 
 Neither server may take focus on macOS (2026-11-20). `playwright` runs
 `--headless`. `chrome-debug` starts the automation Chrome with

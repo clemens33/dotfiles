@@ -13,11 +13,9 @@
       "env": {}
     },
     "playwright": {
-      "command": "npx",
+      "command": "ae-browser-rec",
       "args": [
-        "-y",
-        "@playwright/mcp@0.0.84",
-        "--headless"
+        "playwright-base"
       ],
       "env": {
         "DISPLAY": ""

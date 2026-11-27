@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep both recording MCP servers of one ae launch in the same private directory.
+# Keep browser MCP output in private directories keyed by ae launch.
 set -euo pipefail
 
 case ${1-} in
@@ -11,8 +11,8 @@ case ${1-} in
             exit 2
         fi
         ;;
-    playwright) ;;
-    *) printf '%s\n' 'Usage: ae-browser-rec chrome-devtools|playwright' >&2; exit 2 ;;
+    playwright|playwright-base) ;;
+    *) printf '%s\n' 'Usage: ae-browser-rec chrome-devtools|playwright|playwright-base' >&2; exit 2 ;;
 esac
 
 umask 077
@@ -67,7 +67,7 @@ def enter_directory(name, private=False):
     try:
         os.fchdir(fd)
         if os.path.lexists(".git"):
-            raise ValueError("recordings must live outside Git repositories")
+            raise ValueError("browser output must live outside Git repositories")
         if private:
             os.fchmod(fd, 0o700)
     finally:
@@ -96,11 +96,12 @@ def prepare(pid, server):
     name = f"{stamp}-{session}-{seat}-{pid}"
     home = Path(os.environ["HOME"]).resolve(strict=True)
     if any(os.path.lexists(parent / ".git") for parent in (home, *home.parents)):
-        raise ValueError("recordings must live outside Git repositories")
+        raise ValueError("browser output must live outside Git repositories")
 
+    root = "playwright-output" if server == "playwright-base" else "recordings"
     os.chdir(home)
-    for component in (".local", "share", "ae", "recordings"):
-        enter_directory(component, private=(component == "recordings"))
+    for component in (".local", "share", "ae", root):
+        enter_directory(component, private=(component == root))
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=14)
     with os.scandir() as entries:
         for entry in entries:
@@ -150,5 +151,8 @@ case $1 in
         ;;
     playwright)
         exec npx -y @playwright/mcp@0.0.84 --headless --config "$launch_dir/playwright.json"
+        ;;
+    playwright-base)
+        exec npx -y @playwright/mcp@0.0.84 --headless --output-dir "$launch_dir"
         ;;
 esac
