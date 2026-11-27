@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Keep both recording MCP servers of one ae launch in the same private directory.
+set -euo pipefail
+
+case ${1-} in
+    chrome-devtools)
+        browser_url=${AE_BROWSER_REC_TEST_URL:-http://127.0.0.1:9222}
+        if [[ ! $browser_url =~ ^http://127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] ||
+            (( BASH_REMATCH[1] > 65535 )); then
+            printf '%s\n' 'ae-browser-rec: the test URL must be an HTTP loopback port' >&2
+            exit 2
+        fi
+        ;;
+    playwright) ;;
+    *) printf '%s\n' 'Usage: ae-browser-rec chrome-devtools|playwright' >&2; exit 2 ;;
+esac
+
+umask 077
+launch_dir=$(python3 -I - "$PPID" "$1" <<'PY'
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+STAMP = "%Y%m%dT%H%M%SZ"
+LABEL = r"[A-Za-z0-9_.-]+"
+LAUNCH = re.compile(rf"([0-9]{{8}}T[0-9]{{6}}Z)-{LABEL}-{LABEL}-[1-9][0-9]*")
+
+
+def seat_identity(pid):
+    ae_home = os.environ.get("AE_HOME")
+    matches = []
+    if ae_home:
+        for meta in (Path(ae_home) / "sessions").glob("*/meta"):
+            try:
+                rows = dict(line.split("=", 1) for line in meta.read_text().splitlines() if "=" in line)
+            except FileNotFoundError:  # A session can end while we scan.
+                continue
+            for key, value in rows.items():
+                if not key.startswith("launched."):
+                    continue
+                slot = key[len("launched."):]
+                parts = value.split(":")
+                if len(parts) == 3 and parts[0] == slot and parts[2] == pid:
+                    matches.append((meta.parent.name, rows[f"seat.{slot}"]))
+    if len(matches) > 1:
+        raise ValueError("more than one ae seat claims the harness PID")
+    if matches:
+        return matches[0]
+    if os.environ.get("AE_SESSION") and os.environ.get("TMUX_PANE"):
+        raise ValueError("cannot identify this ae seat by its harness PID")
+    return "local", "standalone"
+
+
+def enter_directory(name, private=False):
+    # Open each component without following links, then pin it as the cwd.
+    try:
+        os.mkdir(name, 0o700)
+    except FileExistsError:
+        pass
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchdir(fd)
+        if os.path.lexists(".git"):
+            raise ValueError("recordings must live outside Git repositories")
+        if private:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def expired(name, cutoff):
+    match = LAUNCH.fullmatch(name)
+    if not match:
+        return False
+    try:
+        return dt.datetime.strptime(match[1], STAMP).replace(tzinfo=dt.timezone.utc) < cutoff
+    except ValueError:  # An unrelated directory may have a date-shaped name.
+        return False
+
+
+def prepare(pid, server):
+    session, seat = seat_identity(pid)
+    if not all(re.fullmatch(LABEL, label) for label in (session, seat)):
+        raise ValueError("invalid ae session or seat name")
+    start = subprocess.check_output(
+        ["ps", "-p", pid, "-o", "lstart="],
+        env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"}, text=True,
+    )
+    stamp = dt.datetime.strptime(" ".join(start.split()), "%a %b %d %H:%M:%S %Y").strftime(STAMP)
+    name = f"{stamp}-{session}-{seat}-{pid}"
+    home = Path(os.environ["HOME"]).resolve(strict=True)
+    if any(os.path.lexists(parent / ".git") for parent in (home, *home.parents)):
+        raise ValueError("recordings must live outside Git repositories")
+
+    os.chdir(home)
+    for component in (".local", "share", "ae", "recordings"):
+        enter_directory(component, private=(component == "recordings"))
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=14)
+    with os.scandir() as entries:
+        for entry in entries:
+            if entry.name != name and expired(entry.name, cutoff) and entry.is_dir(follow_symlinks=False):
+                try:
+                    shutil.rmtree(entry.name)  # fd-based on supported macOS/Linux Python
+                except FileNotFoundError:  # Another seat already pruned this launch.
+                    pass
+                except OSError as exc:
+                    print(f"ae-browser-rec: could not prune {entry.name}: {exc}", file=sys.stderr)
+    enter_directory(name, private=True)
+    launch_dir = str(Path.cwd())
+    if server == "playwright":
+        size = {"width": 960, "height": 540}
+        config = {
+            "outputDir": launch_dir,
+            "browser": {
+                "isolated": True,
+                "contextOptions": {
+                    "viewport": size,
+                    "recordVideo": {"dir": launch_dir, "size": size, "fps": 4},
+                },
+            },
+        }
+        # A reconnect can overlap an earlier startup. Publish complete JSON atomically.
+        with tempfile.NamedTemporaryFile(mode="w", dir=".", delete=False) as config_file:
+            json.dump(config, config_file)
+        os.replace(config_file.name, "playwright.json")
+    return launch_dir
+
+
+try:
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise ValueError("this Python build does not support symlink-safe pruning")
+    print(prepare(*sys.argv[1:]))
+except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+    raise SystemExit(f"ae-browser-rec: {exc}")
+PY
+)
+
+case $1 in
+    chrome-devtools)
+        # With no filePath, screencast_start writes a unique MP4 under os.tmpdir().
+        export TMPDIR="$launch_dir"
+        exec npx -y chrome-devtools-mcp@1.14.0 "--browser-url=$browser_url" \
+            --no-usage-statistics --no-performance-crux --screencast-fps=4 "--filesystem-root=$launch_dir"
+        ;;
+    playwright)
+        exec npx -y @playwright/mcp@0.0.84 --headless --config "$launch_dir/playwright.json"
+        ;;
+esac

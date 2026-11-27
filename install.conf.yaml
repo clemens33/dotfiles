@@ -51,6 +51,7 @@
     ~/.config/open-design/Dockerfile: open-design/Dockerfile
     ~/.local/bin/open-design: bin/open-design
     ~/.local/bin/open-design-mcp: bin/open-design
+    ~/.local/bin/ae-browser-rec: bin/ae-browser-rec
     # Job count for parallel test/build runs from the CPU free right now.
     ~/.local/bin/jobs-budget: bin/jobs-budget
     # Karabiner (macOS only; the dir simply stays unused elsewhere). NOTE: this
@@ -108,6 +109,13 @@
       path: claude/browser-mcp.json
       create: true
       force: true
+    # Only ae's recording profiles use these two files.
+    ~/.config/ae/browser-mcp-rec.json:
+      path: claude/browser-mcp-rec.json
+      create: true
+    ~/.config/ae/browser-rec-prompt.md:
+      path: claude/browser-rec-prompt.md
+      create: true
     # Opt-in Rust language server for Claude Code, off by default
     # (claude/settings.json). A seat that wants it launches with
     # `claude --settings=$HOME/.config/ae/rust-lsp.settings.json`.

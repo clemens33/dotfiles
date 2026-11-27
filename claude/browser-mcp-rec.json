@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "chrome-devtools": {
+      "type": "stdio",
+      "command": "/bin/sh",
+      "args": ["-c", "exec \"$HOME/.local/bin/ae-browser-rec\" chrome-devtools"],
+      "env": {}
+    },
+    "playwright": {
+      "command": "/bin/sh",
+      "args": ["-c", "exec \"$HOME/.local/bin/ae-browser-rec\" playwright"],
+      "env": {"DISPLAY": ""}
+    }
+  }
+}

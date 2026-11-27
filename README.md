@@ -431,6 +431,62 @@ not be shown to work.
 Versions checked: Claude Code 2.1.319, Codex 0.167.0, Grok 1.0.77, OpenCode 2.2.6,
 Antigravity 1.5.3, Copilot CLI 1.0.107.
 
+#### Recording (opt-in)
+
+Ask the ae lead for a seat **with recording**, or use
+`ae spawn <name> --using sonnet55x-rec ...` inside an ae session. The Claude
+profiles `sonnet55x-rec`, `sonnet55x-p-rec` and `opus55h-mic-rec` enable both
+servers. `sol62h-rec` enables Chrome DevTools only. The profiles live in
+`~/.ae/config`. Run `./install` to link their launcher, MCP config and prompt.
+The launcher needs Python 3 and `npx`. Chrome DevTools MCP 1.14.0 is the
+recording pilot. The base browser profiles keep 1.8.0 until after the pilot.
+
+Both servers write under
+`~/.local/share/ae/recordings/<UTC yyyymmddTHHMMSSZ>-<session>-<seat>-<pid>/`.
+The root and launch directories have mode `0700`. Each recording launch
+prunes matching directories whose launch time is more than 14 days old.
+Playwright saves one 4 fps WebM per tab from an isolated headless browser.
+Sign-ins from other Playwright sessions are unavailable in that browser.
+Call `browser_close` or exit cleanly to finalize the WebMs.
+
+Chrome DevTools attaches to the automation Chrome on port 9222. The agent
+calls `screencast_start` with the explicit `pageId` for each tab it opens
+and omits `filePath`. Chrome saves a 4 fps MP4 (AV1) in a unique subdirectory.
+The agent calls `screencast_stop` with that `pageId` before closing the tab
+or reporting. The Claude profiles supply these instructions. For
+`sol62h-rec`, include the instructions in the task prompt because Codex
+requires trust for a profile-supplied startup hook. A hard kill or an
+unstopped Chrome screencast can leave an unfinished clip.
+
+The launch directory also holds both servers' default tool output.
+Chrome DevTools accepts additional file roots from the MCP client.
+Restricting Chrome recording to the seat's own tabs and keeping explicit
+paths inside the launch directory depend on the agent following the
+instructions. A per-seat MCP guard is the follow-up for hard enforcement.
+[Chrome DevTools MCP 1.14.0 source](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/8dd516e3de26ee159a51dae2f3ed58db92ced72a/src/index.ts#L334-L348)
+
+Recordings can contain sign-in forms, tokens in URLs and customer data.
+Keep clips and exports local, outside Git, PRs and uploads. Use a `-web`
+profile to browse with recording off. Close recording seats before deleting
+`~/.local/share/ae/recordings/` to clear saved clips.
+
+For a local GIF on demand, use Playwright's cached FFmpeg to extract PNGs
+from a WebM and ImageMagick to assemble them at 250 ms per frame. This
+example uses the macOS cache from Playwright MCP 0.0.84.
+
+```sh
+(
+  set -eu
+  umask 077
+  clip="/absolute/path/to/recording.webm"
+  frames=$(mktemp -d "${clip%/*}/gif-frames.XXXXXX")
+  trap 'rm -r "$frames"' EXIT
+  "$HOME/Library/Caches/ms-playwright/ffmpeg-1013/ffmpeg-mac" \
+    -hide_banner -i "$clip" -vsync 0 -c:v png "$frames/%04d.png"
+  magick -delay 25 "$frames"/*.png -loop 0 -layers Optimize "${clip%.webm}.gif"
+)
+```
+
 #### Rust language server: off by default
 
 The `rust-analyzer-lsp@claude-plugins-official` plugin stays installed but is
