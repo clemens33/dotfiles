@@ -443,8 +443,9 @@ Ask the ae lead for a seat **with recording**, or use
 profiles `sonnet55x-rec`, `sonnet55x-p-rec` and `opus55h-mic-rec` enable both
 servers. `sol62h-rec` enables Chrome DevTools only. The profiles live in
 `~/.ae/config`. Run `./install` to link their launcher, MCP config and prompt.
-The launcher needs Python 3 and `npx`. Chrome DevTools MCP 1.14.0 is the
-recording pilot. The base browser profiles keep 1.8.0 until after the pilot.
+The launcher needs Python 3 and `npx`. The Chrome recording guard uses Node.js.
+Chrome DevTools MCP 1.14.0 is the recording pilot. The base browser profiles
+keep 1.8.0 until after the pilot.
 
 Both servers write under
 `~/.local/share/ae/recordings/<UTC yyyymmddTHHMMSSZ>-<session>-<seat>-<pid>/`.
@@ -463,11 +464,24 @@ or reporting. The Claude profiles supply these instructions. For
 requires trust for a profile-supplied startup hook. A hard kill or an
 unstopped Chrome screencast can leave an unfinished clip.
 
-The launch directory also holds both servers' default tool output.
-Chrome DevTools accepts additional file roots from the MCP client.
-Restricting Chrome recording to the seat's own tabs and keeping explicit
-paths inside the launch directory depend on the agent following the
-instructions. A per-seat MCP guard is the follow-up for hard enforcement.
+The Chrome recording guard authorizes both screencast calls using the explicit
+`pageId` from a successful `new_page` in that seat. It refuses recording if it
+cannot verify the handshake or attribute the tab. It rejects `filePath` and
+lets Chrome generate the initial destination under the private launch directory.
+The guarded server disables automatic configuration discovery and pins page ID
+routing and the native recorder. The stdio guard limits frames to 16 MiB from
+the client and 32 MiB from the server, where private structured results can
+repeat the public text. Each direction allows 1,024 live requests. Cancelled
+requests release that capacity. The guard reserves their IDs until any late
+reply arrives. Invalid frames or exhausted limits end the connection. Each
+direction can reserve 65,536 cancelled IDs and 4 MiB of string ID data.
+
+The launch directory also holds both servers' default tool output. Chrome
+DevTools accepts additional file roots from the MCP client for ordinary tools.
+The guard covers the two MCP screencast tools and their initial output path.
+Host commands and other processes running as your user can contact Chrome and
+move files directly. Blocking that access requires OS isolation and control of
+browser access.
 [Chrome DevTools MCP 1.14.0 source](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/8dd516e3de26ee159a51dae2f3ed58db92ced72a/src/index.ts#L334-L348)
 
 Recordings can contain sign-in forms, tokens in URLs and customer data.

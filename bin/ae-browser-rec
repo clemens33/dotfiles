@@ -146,8 +146,10 @@ case $1 in
     chrome-devtools)
         # With no filePath, screencast_start writes a unique MP4 under os.tmpdir().
         export TMPDIR="$launch_dir"
-        exec npx -y chrome-devtools-mcp@1.14.0 "--browser-url=$browser_url" \
-            --no-usage-statistics --no-performance-crux --screencast-fps=4 "--filesystem-root=$launch_dir"
+        exec node -- "$(dirname -- "$0")/ae-browser-rec-guard.mjs" \
+            -y chrome-devtools-mcp@1.14.0 "--browser-url=$browser_url" \
+            --no-usage-statistics --no-performance-crux --screencast-fps=4 "--filesystem-root=$launch_dir" \
+            --page-id-routing --experimental-structured-content --no-experimental-screencast
         ;;
     playwright)
         exec npx -y @playwright/mcp@0.0.84 --headless --config "$launch_dir/playwright.json"
