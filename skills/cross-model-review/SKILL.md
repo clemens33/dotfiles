@@ -1,11 +1,10 @@
 ---
 name: cross-model-review
 description: >
-  Get a second model provider onto work: classify the producer by its served model, pick a
-  write-denied reviewer on another provider, route through ae or run a read-only CLI, and reuse
-  the prompt templates. Use when requesting a cross-model review or second opinion, or when a
-  commit is gated on one. Not the policy on when review is mandatory (that stays in AGENTS.md)
-  and not a reviewer itself (use `code-review` or `security-review`).
+  Get a review from a different model provider. Use an ae reviewer seat or a write-denied CLI
+  and reuse the prompt templates. Use when requesting a cross-model review or second opinion,
+  or when a commit is gated on one. AGENTS.md defines when review is mandatory. For the review
+  itself, use `code-review` or `security-review`.
 metadata:
   category: preference
 
@@ -51,35 +50,10 @@ invoke them by their full session path:
 /Users/ckriech/.ae/sessions/<session>/retire <name>                       # you spawned it, you retire it
 ```
 
-A reviewer seat must **deny writes**, so it cannot mutate the checkout it reads. Choose a
-profile on an eligible provider whose launch line in `~/.ae/config` shows the denial; never use
-a build profile. The properties to look for:
-
-- Codex: `-s read-only` — denies built-in writes only (see the gap below)
-- Claude: `--restricted --strict-mcp-config`, Edit/Write/NotebookEdit disallowed, no Bash
-- Grok: `--sandbox read-only`
-
-Confirm the profile exists in `~/.ae/config` and carries the denial before naming it. A
-same-named build profile does not count: a write-capable reviewer can mutate the live checkout
-it was asked to read, which is exactly what these seats exist to prevent. If no write-denied
-seat on a different provider is available, say so: the mandatory gate stays OPEN and nothing
-is committed unless the user explicitly waives it. A write-denied seat can still author
-acceptance tests under the spec-first rule: it supplies the frozen test content, and the driver
-installs it byte-identically; authorship grants it no write access.
-
-**Known gap on Codex seats.** `-s read-only` covers the model's built-in filesystem tools. It
-does **not** disable write-capable tools reached through a configured MCP server: an MCP server
-with an edit or shell tool in scope can still mutate the checkout. Claude seats close this with
-`--strict-mcp-config`; Codex seats have no equivalent. Read a Codex seat as *built-in writes
-denied*, not as read-only, and keep write-capable MCP servers out of a reviewer's config rather
-than relying on the sandbox flag.
-
-Claude review seats have no Bash and no MCP, so the **producer** writes the diff for them to
-read:
-
-```bash
-git diff <base>...HEAD > .local/review/<id>.diff   # producer writes; reviewer only Reads
-```
+Choose a reviewer seat from the ae spend policy. Its brief must limit writes to one named
+review file. Keep one writer per file. The requester records `git status` before the review
+and checks it again after the verdict. Any write by the reviewer outside the named review
+file voids the verdict.
 
 Do not shell out to another CLI (`codex exec`, `claude -p`, `grok -p`) and do not use your
 harness's internal subagents for cross-model review. ae agents are visible to the human (own
@@ -87,6 +61,12 @@ pane), steward-monitored, and messageable; CLI and internal runs are invisible t
 you. The CLI forms below are for non-ae contexts only.
 
 ## Outside ae — CLI invocation
+
+Run reviewer CLIs with write denial. If a reviewer needs a diff file, the producer writes it.
+
+```bash
+git diff <base>...HEAD > .local/review/<id>.diff
+```
 
 Pick the form by the *provider you need*, not by the tool you are running in — an OpenCode
 session already serving an Anthropic model calls Codex, and a Claude Code session reviewing
@@ -114,6 +94,11 @@ For code review, `codex review -c sandbox_mode="read-only" -c approval_policy="n
 is a shortcut when available. These overrides are untested on `codex review`; if the installed
 version rejects them, use the `codex exec` form above with a review prompt.
 
+**Known Codex gap.** `-s read-only` covers the model's built-in filesystem tools. A configured
+MCP server with an edit or shell tool can still mutate the checkout. Claude provides
+`--strict-mcp-config` to control which MCP servers load. Codex has no equivalent flag. Keep
+write-capable MCP servers out of the reviewer's configuration.
+
 **Need an Anthropic reviewer → Claude:**
 
 ```bash
@@ -127,6 +112,17 @@ named, it does not deny the others. Denying the write tools (`--disallowedTools`
 write even when Edit and Write are gone. Never pair `--permission-mode bypassPermissions` with
 unrestricted `Bash` and call the run read-only. For research or debugging that genuinely needs
 to write, grant it deliberately and run in an isolated worktree.
+
+**Need an xAI reviewer → Grok:**
+
+```bash
+grok --sandbox read-only
+```
+
+## If no eligible reviewer is available
+
+If a mandatory review has no eligible reviewer on a different provider, tell the user and
+wait for an explicit waiver before committing.
 
 ## Prompt templates
 
@@ -176,14 +172,17 @@ Write validated findings and corrections to .local/research.md.
 Cross-model output goes to `.local/` (gitignored, never committed). Ensure `.local/` is in the
 repository's `.gitignore` before proceeding; add it if missing.
 
+Under the spec-first rule, the reviewer can supply frozen acceptance tests in the review file
+or CLI output. The driver installs the test content byte-identically.
+
 ## Acting on the verdict
 
 Record the reviewer's provider and profile in the verdict line, so a later reader can check the
 diversity gate was met rather than take it on trust:
 
 ```
-gate: OpenAI/<write-denied-profile> PASS
-gate: Anthropic/<write-denied-profile> BLOCKER x1, IMPORTANT x2
+gate: OpenAI/<profile> PASS
+gate: Anthropic/<profile> BLOCKER x1, IMPORTANT x2
 ```
 
 - **BLOCKER** → must fix, no exceptions
