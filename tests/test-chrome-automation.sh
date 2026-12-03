@@ -21,6 +21,7 @@ CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 HEADLESS_PID = 410001
 INTERACTIVE_PID = 410002
 OTHER_PID = 410003
+VISIBLE_PID = 410004
 
 STUB = r'''
 import json
@@ -52,15 +53,22 @@ elif name == 'lsof':
 elif name == 'curl':
     if args[-1:] != ['http://127.0.0.1:9222/json/version'] or not state['ready']:
         sys.exit(1)
+    if '-o' not in args:
+        if args[:3] != ['-q', '--noproxy', '*']:
+            sys.exit('fixture curl: discovery must bypass curl configuration and proxies')
+        print(json.dumps({'webSocketDebuggerUrl': state.get(
+            'websocket_url', 'ws://untrusted.invalid:9999/devtools/browser/fixture-123',
+        )}))
 elif name == 'open':
     if '--args' not in args or state['processes'].get(str(410002)):
         sys.exit('fixture open: invalid launch or profile still busy')
     chrome_args = args[args.index('--args') + 1:]
     chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
     command = [chrome, *chrome_args]
-    if '--headless=new' in chrome_args:
-        state['processes']['410001'] = command
-        state['listener'] = state.get('listener_after_start', 410001)
+    if '--headless=new' in chrome_args or '--no-startup-window' in chrome_args:
+        pid = 410001 if '--headless=new' in chrome_args else 410004
+        state['processes'][str(pid)] = command
+        state['listener'] = state.get('listener_after_start', pid)
         state['ready'] = state.get('ready_after_start', True)
     else:
         state['processes']['410002'] = command
@@ -78,12 +86,15 @@ elif name != 'google-chrome':
 '''
 
 SITE_FIXTURE = r'''
+import base64
 import ctypes
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import struct
 import sys
 
@@ -133,6 +144,91 @@ def simulated_kill(pid, signum):
             state['ready'] = False
         state_path.write_text(json.dumps(state))
 
+def record(*event):
+    with (directory / 'calls.jsonl').open('a') as log:
+        log.write(json.dumps(event) + '\n')
+
+def server_frame(payload, opcode=1):
+    return bytes([0x80 | opcode, len(payload)]) + payload
+
+class FixtureWebSocket:
+    def __init__(self, failure):
+        self.failure = failure
+        self.pending = b''
+        self.upgraded = False
+
+    def settimeout(self, timeout):
+        if timeout <= 0:
+            raise AssertionError('socket operations must have a positive timeout')
+
+    def sendall(self, data):
+        if not self.upgraded:
+            headers, tail = bytes(data).split(b'\r\n\r\n', 1)
+            line, *fields = headers.decode('ascii').split('\r\n')
+            headers = dict((key.lower(), value.strip()) for key, value in
+                           (field.split(':', 1) for field in fields))
+            if (line != 'GET /devtools/browser/fixture-123 HTTP/1.1' or tail
+                    or headers.get('host') != '127.0.0.1:9222'
+                    or headers.get('upgrade', '').lower() != 'websocket'
+                    or headers.get('connection', '').lower() != 'upgrade'
+                    or headers.get('sec-websocket-version') != '13'
+                    or 'origin' in headers):
+                raise AssertionError(f'wrong WebSocket upgrade request: {line}, {headers}')
+            key = headers['sec-websocket-key'].encode('ascii')
+            if len(base64.b64decode(key, validate=True)) != 16:
+                raise AssertionError('bad WebSocket handshake key')
+            guid = b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+            accept = base64.b64encode(hashlib.sha1(key + guid).digest())
+            status = b'403 Forbidden' if self.failure == 'http' else b'101 Switching Protocols'
+            if self.failure == 'accept':
+                accept = base64.b64encode(b'wrong handshake digest')
+            self.pending = (b'HTTP/1.1 ' + status + b'\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                            b'Sec-WebSocket-Accept: ' + accept + b'\r\n\r\n'
+                            + server_frame(b'{"method":"Target.targetCreated","params":{}}'))
+            self.upgraded = True
+            return
+
+        data = bytes(data)
+        if data[0] != 0x81 or not data[1] & 0x80:
+            raise AssertionError('createTarget must use a masked FIN text frame')
+        length = data[1] & 0x7f
+        offset = 2
+        if length == 126:
+            length = int.from_bytes(data[2:4], 'big')
+            offset = 4
+        mask, payload = data[offset:offset + 4], data[offset + 4:]
+        if len(payload) != length:
+            raise AssertionError('invalid WebSocket frame length')
+        message = json.loads(bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload)))
+        record('target', message)
+        replies = {
+            'error': server_frame(b'{"id":1,"error":{"code":-32000,"message":"fixture error"}}'),
+            'missing-target': server_frame(b'{"id":1,"result":{}}'),
+            'close': server_frame(b'', opcode=8),
+            'eof': b'',
+            'deadline': b'',
+            'oversize': b'\x81\x7f' + (65537).to_bytes(8, 'big'),
+            'garbage': server_frame(b'not JSON'),
+        }
+        self.pending += replies.get(self.failure, server_frame(b'{"id":1,"result":{"targetId":"fixture-tab"}}'))
+
+    def recv(self, size):
+        if not self.pending and self.failure == 'deadline':
+            raise socket.timeout('fixture peer stopped responding')
+        data, self.pending = self.pending[:size], self.pending[size:]
+        return data
+
+    def close(self):
+        record('ws-close')
+
+def connect_fixture(address, timeout):
+    record('ws-connect', address)
+    state = json.loads((directory / 'state.json').read_text())
+    if (address != ('127.0.0.1', 9222) or timeout <= 0
+            or state['listener'] != 410004 or not state['ready']):
+        raise AssertionError('bootstrap must connect to the ready visible instance on loopback')
+    return FixtureWebSocket(state.get('websocket_failure'))
+
 def block_external_effects(event, args):
     if event == 'subprocess.Popen':
         executable = Path(os.fsdecode(args[0]))
@@ -144,6 +240,7 @@ def block_external_effects(event, args):
 
 os.kill = simulated_kill
 ctypes.CDLL = load_fake_libc
+socket.create_connection = connect_fixture
 sys.addaudithook(block_external_effects)
 '''
 
@@ -170,7 +267,7 @@ class Fixture:
             stub.chmod(stat.S_IRWXU)
         (base / 'sitecustomize.py').write_text(textwrap.dedent(SITE_FIXTURE))
         self.env = os.environ.copy()
-        for var in ('AE_SESSION', 'CLAUDECODE', 'PYTHONSAFEPATH', 'XDG_STATE_HOME'):
+        for var in ('AE_SESSION', 'CLAUDECODE', 'CHROME_AUTOMATION_MODE', 'PYTHONSAFEPATH', 'XDG_STATE_HOME'):
             self.env.pop(var, None)
         self.env.update(
             HOME=str(self.home),
@@ -187,6 +284,10 @@ class Fixture:
     @property
     def automation(self):
         return self.command(self.profile_flag, '--headless=new', '--remote-debugging-port=9222')
+
+    @property
+    def visible(self):
+        return self.command(self.profile_flag, '--no-startup-window', '--remote-debugging-port=9222')
 
     def reset(self, *, platform='Darwin', processes=None, listener=None, ready=False, **state):
         self.log.write_text('')
@@ -210,17 +311,34 @@ class Fixture:
         return self.events('open', 'kill', 'google-chrome')
 
 
-def assert_headless(event, fixture):
+def automation_flags(event, fixture):
     check(event[0] == 'open', f'expected a launch: {event}')
     delimiter = event.index('--args')
     flags = event[delimiter + 1:]
     check('Google Chrome' in event[1:delimiter], 'launch did not select signed Google Chrome')
     options = ''.join(arg.removeprefix('-') for arg in event[1:delimiter] if arg.startswith('-'))
     check('g' in options and 'n' in options, 'launch omitted background or separate-instance open option')
-    check('--headless=new' in flags, 'automation must start headless')
     check('--remote-debugging-port=9222' in flags, 'automation must serve its existing debug port')
     check([arg for arg in flags if arg.startswith('--user-data-dir')] == [fixture.profile_flag],
           'automation must use the existing profile, including spaces in its path')
+    return flags
+
+
+def assert_headless(event, fixture):
+    check('--headless=new' in automation_flags(event, fixture), 'automation must start headless by default')
+
+
+def assert_visible(event, fixture):
+    flags = automation_flags(event, fixture)
+    check('--no-startup-window' in flags, 'visible mode must wait for a background tab to open the first window')
+    check(not any(arg.startswith('--headless') for arg in flags), 'visible mode must allow the owner to see Chrome')
+    check('--restore-last-session' not in flags, 'visible mode must avoid requesting any startup windows')
+    check(fixture.events('ws-connect') == [['ws-connect', ['127.0.0.1', 9222]]],
+          'each new visible instance must get a single window bootstrap on loopback')
+    check(fixture.events('target') == [
+        ['target', {'id': 1, 'method': 'Target.createTarget',
+                    'params': {'url': 'about:blank', 'background': True}}],
+    ], 'visible mode must create exactly one background about:blank target')
 
 
 def assert_interactive(event, fixture):
@@ -243,6 +361,9 @@ def test_start(fixture):
     check(fixture.events('lsof') and fixture.events('curl'), 'start reported success without checking readiness')
     fixture.run('start')
     check(fixture.mutations() == [launch], 'a second start changed the running browser')
+    fixture.run('headless')
+    check(fixture.mutations() == [launch], 'explicit headless changed an already ready headless browser')
+    check(not fixture.events('ws-connect', 'target'), 'headless and no-op starts must not bootstrap a window')
 
     fixture.reset(processes={OTHER_PID: fixture.command(fixture.profile_flag)}, listener=OTHER_PID)
     fixture.run('start', exit_code=1)
@@ -259,6 +380,110 @@ def test_start(fixture):
         assert_headless(launch, fixture)
         check(all(event == ['kill', HEADLESS_PID, signal.SIGTERM] for event in fixture.events('kill')),
               'readiness failure signalled a process the launcher does not own')
+
+
+def test_visible(fixture):
+    fixture.reset()
+    fixture.run('visible')
+    (launch,) = fixture.mutations()
+    assert_visible(launch, fixture)
+    check(fixture.events('lsof') and fixture.events('curl'), 'visible start did not check debug port readiness')
+    status = fixture.run('status')
+    check('visible' in status.stdout.lower() and fixture.mutations() == [launch],
+          'status must report visible mode without changing it')
+    fixture.run('start', AE_SESSION='agent', CHROME_AUTOMATION_MODE='visible')
+    assert_visible(launch, fixture)
+    check(fixture.mutations() == [launch], 'ensuring Chrome runs must preserve an active visible session')
+
+    fixture.reset()
+    fixture.run('start', CHROME_AUTOMATION_MODE='visible')
+    (launch,) = fixture.mutations()
+    assert_visible(launch, fixture)
+
+    fixture.reset()
+    fixture.run('start', exit_code=1, CHROME_AUTOMATION_MODE='unknown')
+    check(not fixture.mutations(), 'an invalid default mode changed Chrome state')
+
+    fixture.reset()
+    fixture.run('start', CHROME_AUTOMATION_MODE='')
+    (launch,) = fixture.mutations()
+    assert_headless(launch, fixture)
+    check(not fixture.events('ws-connect', 'target'), 'an empty default must launch headless')
+
+    for variable in ('AE_SESSION', 'CLAUDECODE'):
+        fixture.reset(processes={HEADLESS_PID: fixture.automation}, listener=HEADLESS_PID, ready=True)
+        fixture.run('visible', exit_code=1, **{variable: 'agent'})
+        check(not fixture.mutations(), f'{variable} allowed explicit visible to switch Chrome modes')
+        fixture.reset()
+        fixture.run('start', exit_code=1, CHROME_AUTOMATION_MODE='visible', **{variable: 'agent'})
+        check(not fixture.mutations(), f'{variable} allowed visible to launch through the default mode')
+
+    fixture.reset(processes={HEADLESS_PID: fixture.automation}, listener=HEADLESS_PID, ready=True)
+    fixture.run('visible')
+    term, launch = fixture.mutations()
+    check(term == ['kill', HEADLESS_PID, signal.SIGTERM], 'switching to visible must stop the matching headless Chrome')
+    assert_visible(launch, fixture)
+
+    fixture.reset(processes={VISIBLE_PID: fixture.visible}, listener=VISIBLE_PID, ready=True)
+    fixture.run('visible')
+    term, launch = fixture.mutations()
+    check(term == ['kill', VISIBLE_PID, signal.SIGTERM], 'visible refresh must stop the matching visible Chrome')
+    assert_visible(launch, fixture)
+
+    fixture.reset(processes={VISIBLE_PID: fixture.visible}, listener=VISIBLE_PID, ready=True)
+    fixture.run(AE_SESSION='agent')
+    check(not fixture.mutations(), 'ensuring Chrome runs must preserve an active visible session')
+    check(not fixture.events('ws-connect', 'target'), 'a visible no-op must not create another target')
+    fixture.run('headless')
+    term, launch = fixture.mutations()
+    check(term == ['kill', VISIBLE_PID, signal.SIGTERM], 'switching to headless must stop the matching visible Chrome')
+    assert_headless(launch, fixture)
+    status = fixture.run('status')
+    check('headless' in status.stdout.lower() and fixture.mutations() == [term, launch],
+          'status must report headless mode without changing it')
+
+    fixture.reset(processes={VISIBLE_PID: fixture.visible}, listener=VISIBLE_PID, ready=True)
+    fixture.run('stop')
+    check(fixture.mutations() == [['kill', VISIBLE_PID, signal.SIGTERM]], 'stop must handle confirmed visible Chrome')
+
+    fixture.reset(processes={HEADLESS_PID: fixture.automation}, listener=HEADLESS_PID, ready=True, ignore_term=True)
+    fixture.run('visible', exit_code=1)
+    check(fixture.mutations() == [['kill', HEADLESS_PID, signal.SIGTERM]],
+          'switching modes must wait for the existing Chrome to release the profile')
+
+    old_windowed = fixture.command(fixture.profile_flag, '--remote-debugging-port=9222')
+    cases = (
+        {'processes': {OTHER_PID: old_windowed}},
+        {'processes': {OTHER_PID: [*fixture.visible, '--headless=new']}},
+        {'processes': {OTHER_PID: [*old_windowed, '--no-startup-window=false']}},
+        {'processes': {OTHER_PID: fixture.visible}, 'executables': {OTHER_PID: '/usr/bin/other'}},
+        {'processes': {OTHER_PID: fixture.visible}, 'kernel_errors': {OTHER_PID: 'EPERM'}},
+        {'processes': {}},
+    )
+    for foreign in cases:
+        fixture.reset(listener=OTHER_PID, ready=True, **foreign)
+        for mode in ('start', 'headless', 'visible'):
+            fixture.run(mode, exit_code=1)
+            check(not fixture.mutations(), f'{mode} attempted to replace an unconfirmed Chrome or a foreign listener')
+
+def test_visible_bootstrap_failure(fixture):
+    failures = (
+        ({'websocket_url': 'ws://localhost/devtools/browser/invalid%20id'}, 0, 0),
+        ({'websocket_failure': 'http'}, 1, 0),
+        ({'websocket_failure': 'accept'}, 1, 0),
+        *(({'websocket_failure': failure}, 1, 1)
+          for failure in ('error', 'missing-target', 'close', 'eof', 'oversize', 'garbage', 'deadline')),
+    )
+    for state, connections, requests in failures:
+        fixture.reset(**state)
+        fixture.run('visible', exit_code=1)
+        launch, term = fixture.mutations()
+        check(launch[0] == 'open' and term == ['kill', VISIBLE_PID, signal.SIGTERM],
+              f'failed bootstrap must stop only the just-launched visible Chrome: {state}')
+        check(not json.loads(fixture.state_path.read_text())['processes'],
+              f'failed bootstrap left the profile in use: {state}')
+        check(len(fixture.events('ws-connect')) == connections and len(fixture.events('target')) == requests,
+              f'failed bootstrap continued after a bad reply or retried target creation: {state}')
 
 
 def test_stop(fixture):
@@ -314,6 +539,10 @@ def test_signin(fixture):
         fixture.run('signin', exit_code=1, **{variable: 'agent'})
         check(not fixture.mutations(), f'{variable} allowed agent sign-in to change Chrome state')
 
+    fixture.reset(processes={VISIBLE_PID: fixture.visible}, listener=VISIBLE_PID, ready=True)
+    fixture.run('signin', exit_code=1, CHROME_AUTOMATION_MODE='unknown')
+    check(not fixture.mutations(), 'an invalid default mode allowed sign-in to change Chrome state')
+
     fixture.reset(processes={INTERACTIVE_PID: fixture.command(fixture.profile_flag)})
     fixture.run('signin', exit_code=1)
     check(not fixture.mutations(), 'sign-in acted on an already interactive owner session')
@@ -340,15 +569,22 @@ def test_signin(fixture):
     check(len(fixture.mutations()) == 3, 'sign-in must start precisely one new headless instance')
     assert_headless(fixture.mutations()[-1], fixture)
 
+    fixture.reset(processes={VISIBLE_PID: fixture.visible}, listener=VISIBLE_PID, ready=True)
+    fixture.run('signin')
+    term, interactive, resumed = fixture.mutations()
+    check(term == ['kill', VISIBLE_PID, signal.SIGTERM], 'sign-in must stop only the matching visible process')
+    assert_interactive(interactive, fixture)
+    assert_visible(resumed, fixture)
+
 
 def test_linux_start(fixture):
     fixture.reset(platform='Linux')
-    fixture.run('start')
+    fixture.run('start', CHROME_AUTOMATION_MODE='visible')
     (launch,) = fixture.mutations()
     check(launch[0] == 'google-chrome' and sorted(launch[1:]) == sorted([
         '--remote-debugging-port=9222', fixture.profile_flag,
     ]), 'Linux start must keep the previous Chrome arguments')
-    for mode in ('signin', 'stop', 'status'):
+    for mode in ('headless', 'visible', 'signin', 'stop', 'status'):
         fixture.run(mode, exit_code=1)
     check(fixture.mutations() == [launch], 'a macOS-only mode changed Chrome state on Linux')
 
@@ -356,9 +592,11 @@ def test_linux_start(fixture):
 check(LAUNCHER.is_file() and os.access(LAUNCHER, os.X_OK), f'missing executable launcher: {LAUNCHER}')
 with tempfile.TemporaryDirectory(prefix='test-chrome-automation-') as scratch:
     fixture = Fixture(Path(scratch))
+    test_visible(fixture)
+    test_visible_bootstrap_failure(fixture)
     test_start(fixture)
     test_stop(fixture)
     test_signin(fixture)
     test_linux_start(fixture)
-print('PASS: Chrome automation launch, ownership, graceful stop, and sign-in handoff')
+print('PASS: Chrome automation modes, ownership, graceful stop, and sign-in handoff')
 PY
