@@ -76,22 +76,20 @@ no_latest() {
 }
 check 'the opt-in file never uses @latest' no_latest
 
-# --- 4b. chrome-debug starts the automation Chrome in the background on macOS ----
+# --- 4b. chrome-debug has one launcher behind it --------------------------------
 
-# Live test 2026-11-20 (.local/bgfocus/live.md): -g alone never kept Chrome in the
-# background (8 of 8 launches became the front app); a launch with --no-startup-window did not.
-# Needs -n (a new instance, never the daily Chrome) and -g in the open flags, and
-# --no-startup-window as an argument after --args.
-chrome_debug_background() {
-    cdb_line=$(grep -E '^[[:space:]]*open ' "$ROOT/fish/functions/chrome-debug.fish") || return 1
-    cdb_flags=${cdb_line%%--args*}
-    cdb_args=${cdb_line#*--args}
-    [ "$cdb_flags" != "$cdb_line" ] || return 1
-    printf '%s\n' "$cdb_flags" | grep -Eq ' -[a-z]*n[a-z]*( |$)' || return 1
-    printf '%s\n' "$cdb_flags" | grep -Eq ' -[a-z]*g[a-z]*( |$)' || return 1
-    printf '%s\n' "$cdb_args" | grep -Eq '(^| )--no-startup-window( |$)'
+# What the launcher starts is the contract of tests/test-chrome-automation.sh
+# (headless on macOS, sign-in without a debug port). Here: chrome-debug and the
+# installed command are that launcher, and chrome-debug starts nothing itself.
+chrome_debug_delegates() {
+    cdb_body=$(grep -Ev '^[[:space:]]*#' "$ROOT/fish/functions/chrome-debug.fish")
+    printf '%s\n' "$cdb_body" | grep -Eq '^[[:space:]]*command chrome-automation \$argv$' || return 1
+    ! printf '%s\n' "$cdb_body" | grep -Eq '^[[:space:]]*(open|google-chrome)[[:space:]]'
 }
-check 'chrome-debug launches the macOS instance with open -n -g and --no-startup-window after --args' chrome_debug_background
+check 'chrome-debug delegates to chrome-automation and launches nothing itself' chrome_debug_delegates
+check 'install links bin/chrome-automation to ~/.local/bin' \
+    grep -Eq '^[[:space:]]*~/\.local/bin/chrome-automation: bin/chrome-automation$' "$ROOT/install.conf.yaml"
+check 'bin/chrome-automation is executable' test -x "$ROOT/bin/chrome-automation"
 
 # --- 5. playwright is off by default for every Claude home -----------------------
 

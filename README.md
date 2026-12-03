@@ -400,15 +400,33 @@ Playwright keeps automatically named artifacts out of Git workspaces in
 `~/.local/share/ae/playwright-output/<UTC>-<session>-<seat>-<pid>/` and prunes
 launch directories older than 14 days. Explicit filenames still resolve against the workspace.
 
-Neither server may take focus on macOS (2026-11-20). `playwright` runs
-`--headless`. `chrome-debug` starts the automation Chrome with
-`open -nga ... --no-startup-window`, because `-g` alone does not stop Chrome
-from activating itself: the instance starts without a window, and the first
-`new_page` with `background=true` opens one without taking focus. A
-`chrome-devtools` agent opens tabs with `new_page` `background=true` and no
-`isolatedContext` (chrome-devtools-mcp 1.8.0 drops `background` for an isolated
-context) and calls `select_page` without `bringToFront`. A manual SSO login
-needs a Dock click on the second Chrome icon to open a window (not verified).
+Neither server may take focus or raise a window on macOS. `playwright` runs
+`--headless`, and so does the automation Chrome on port 9222 (2026-12-03). A
+visible Chrome could not meet this: `new_page` without `background=true`,
+`select_page` with `bringToFront=true` and a `target=_blank` click took focus in
+an automation Chrome that had been the front app once, and `window.open` or a
+page `alert` raised its window even in one that had not. No MCP flag covers page
+behaviour.
+
+`bin/chrome-automation` is the only launcher, and the fish function
+`chrome-debug` calls it. In another shell, run `chrome-automation` with the same
+arguments. Never start Chrome with `--remote-debugging-port` any
+other way.
+
+| Command | Effect on macOS |
+|---|---|
+| `chrome-debug` (or `chrome-debug start`) | Starts the headless instance on `~/.chrome-automation`, or does nothing when it runs. It refuses while a windowed Chrome holds that profile, and never signals it. |
+| `chrome-debug signin` | For you only. Stops the headless instance and opens a window on the same profile without a debugging port, so no seat can attach. Quit it with Cmd+Q to start the headless instance again. Refused when `AE_SESSION` or `CLAUDECODE` is set: a guard against accidental use, not an authorization boundary. |
+| `chrome-debug stop` | Stops the headless instance with SIGTERM. |
+| `chrome-debug status` | Prints which instance holds the profile. |
+
+One-time change on a Mac that ran the older launchers: run `./install`, quit the
+windowed automation Chrome (Cmd+Q), run `scripts/chrome-automation-app.sh` so
+that the Dock app "Chrome Automation" runs `chrome-automation signin`, then run
+`chrome-debug`. You cannot watch a seat in the headless instance. Sign-in kept
+across the window and headless sessions, and MIC Conditional Access in headless
+Chrome: not verified. On Linux and WSL `chrome-debug` starts a windowed Chrome
+with the port, as before.
 
 Playwright is also off where a project `.mcp.json` declares it: `claude/settings.json`
 sets `disabledMcpjsonServers: ["playwright"]` for all three Claude homes. The
