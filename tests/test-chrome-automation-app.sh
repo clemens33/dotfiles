@@ -2,8 +2,10 @@
 # Contract for scripts/chrome-automation-app.sh, offline: uname, codesign and
 # osascript are stubs, HOME is a throwaway directory, nothing is launched.
 #
-# Requirement: opening the Dock app only runs `chrome-automation signin`; a
-# failed signing leaves the current app as it was; the replaced app is kept.
+# Requirement: opening the Dock app only runs `chrome-automation dock`, and its
+# outcome reaches the owner through dock.log and a notification, never a modal
+# dialog; a failed signing leaves the current app as it was; the replaced app is
+# kept.
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P)
@@ -34,8 +36,7 @@ esac
 EOF
 cat >"$STUB/osascript" <<'EOF'
 #!/bin/sh
-for last; do :; done
-printf 'alert: %s\n' "$last" >>"$STUB_LOG"
+printf 'osascript: %s\n' "$*" >>"$STUB_LOG"
 EOF
 chmod +x "$STUB"/*
 
@@ -75,8 +76,8 @@ done
 old_app
 sh "$SCRIPT" >/dev/null || fail 'update failed'
 # shellcheck disable=SC2016 # matched literally
-grep -Fq '"$HOME/.local/bin/chrome-automation" signin' "$APP/Contents/MacOS/launcher" ||
-    fail 'the new launcher does not run chrome-automation signin'
+grep -Fq '"$HOME/.local/bin/chrome-automation" dock' "$APP/Contents/MacOS/launcher" ||
+    fail 'the new launcher does not run chrome-automation dock'
 if grep -Eq 'remote-debugging|open -' "$APP/Contents/MacOS/launcher"; then
     fail 'the new launcher still starts Chrome itself'
 fi
@@ -95,13 +96,25 @@ sh "$SCRIPT" >/dev/null || fail 'the second run failed'
 [ "$(snapshot)" = "$before" ] || fail 'the second run changed the app'
 if grep -q -- '--sign' "$STUB_LOG"; then fail 'the second run signed again'; fi
 
-# A failing sign-in is shown to the owner, who has no terminal behind a Dock click.
+# A Dock click has no terminal behind it: success and failure both reach the owner.
 mkdir -p "$HOME/.local/bin"
-printf '#!/bin/sh\necho "args=$*"\nexit 1\n' >"$HOME/.local/bin/chrome-automation"
-chmod +x "$HOME/.local/bin/chrome-automation"
-: >"$STUB_LOG"
-if sh "$APP/Contents/MacOS/launcher"; then fail 'the app hid a failed sign-in'; fi
-grep -Fxq 'alert: args=signin' "$STUB_LOG" || fail 'the failure was not shown, or signin was not what ran'
+log="$HOME/.local/state/chrome-automation/dock.log"
+for code in 0 7; do
+    printf '#!/bin/sh\necho "args=$*"\necho "second line $((1000 + %s))" >&2\nexit %s\n' "$code" "$code" \
+        >"$HOME/.local/bin/chrome-automation"
+    chmod +x "$HOME/.local/bin/chrome-automation"
+    : >"$STUB_LOG"
+    rc=0
+    sh "$APP/Contents/MacOS/launcher" || rc=$?
+    [ "$rc" = "$code" ] || fail "exit $code: the app returned $rc"
+    grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} args=dock$' "$log" || fail "exit $code: no stamped log line"
+    grep -Fq "second line $((1000 + code))" "$log" || fail "exit $code: stderr is missing from the log"
+    grep -Fq 'display notification (item 1 of argv) with title "Chrome Automation"' "$STUB_LOG" ||
+        fail "exit $code: no notification"
+    grep -Fq "end run args=dock" "$STUB_LOG" || fail "exit $code: the output is not the notification argument"
+    if grep -Eq 'display alert|display dialog|activate' "$STUB_LOG"; then fail "exit $code: a modal or activating notice"; fi
+done
+[ "$(grep -c 'args=dock' "$log")" = 2 ] || fail 'the log was not appended to'
 
 old_app
 rm -rf "$APP"
@@ -170,4 +183,4 @@ if RECREATE_AFTER_BACKUP=1 sh "$SCRIPT" >/dev/null 2>&1; then fail 'reported suc
 [ ! -e "$APP/bundle.app" ] || fail 'nested the new bundle inside the target'
 rm -f "$STUB/mv"
 
-printf 'PASS: Chrome Automation app update, failure safety and sign-in delegation\n'
+printf 'PASS: Chrome Automation app update, failure safety and Dock delegation\n'

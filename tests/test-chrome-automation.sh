@@ -4,7 +4,7 @@
 set -eu
 
 ROOT=${CHROME_FOCUS_ROOT:-$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P)}
-python3 - "$ROOT/bin/chrome-automation" <<'PY'
+python3 - "$ROOT/bin/chrome-automation" "$ROOT/scripts/chrome-automation-app.sh" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,8 @@ import tempfile
 import textwrap
 import time
 
-LAUNCHER = Path(sys.argv[1])
+LAUNCHER = Path(sys.argv[1]).resolve()
+APP_INSTALLER = Path(sys.argv[2]).resolve()
 CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 HEADLESS_PID = 410001
 INTERACTIVE_PID = 410002
@@ -51,9 +52,15 @@ elif name == 'lsof':
         sys.exit(1)
     print(state['listener'])
 elif name == 'curl':
-    if args[-1:] != ['http://127.0.0.1:9222/json/version'] or not state['ready']:
+    if not state['ready']:
         sys.exit(1)
-    if '-o' not in args:
+    if args[-1:] == ['http://127.0.0.1:9222/json/list']:
+        if args[:3] != ['-q', '--noproxy', '*'] or state.get('page_discovery_fails'):
+            sys.exit(1)
+        print(json.dumps(state.get('targets', [{'id': 'existing-tab', 'type': 'page'}])))
+    elif args[-1:] != ['http://127.0.0.1:9222/json/version']:
+        sys.exit(1)
+    elif '-o' not in args:
         if args[:3] != ['-q', '--noproxy', '*']:
             sys.exit('fixture curl: discovery must bypass curl configuration and proxies')
         print(json.dumps({'webSocketDebuggerUrl': state.get(
@@ -81,7 +88,10 @@ elif name == 'open':
                     sys.exit('fixture signin timed out')
                 time.sleep(0.01)
     state_path.write_text(json.dumps(state))
-elif name != 'google-chrome':
+elif name == 'codesign':
+    if args[0] not in ('--sign', '--verify'):
+        sys.exit('unexpected fixture codesign arguments')
+elif name not in ('google-chrome', 'osascript'):
     sys.exit('unexpected fixture command: ' + name)
 '''
 
@@ -258,9 +268,10 @@ class Fixture:
         self.profile_flag = f'--user-data-dir={self.home / ".chrome-automation"}'
         self.log = base / 'calls.jsonl'
         self.state_path = base / 'state.json'
+        self.dock_log = self.home / '.local/state/chrome-automation/dock.log'
         self.stub_bin = base / 'bin'
         self.stub_bin.mkdir()
-        commands = ('uname', 'ps', 'lsof', 'curl', 'open', 'google-chrome')
+        commands = ('uname', 'ps', 'lsof', 'curl', 'open', 'google-chrome', 'codesign', 'osascript')
         for name in commands:
             stub = self.stub_bin / name
             stub.write_text(f'#!{sys.executable}\n' + textwrap.dedent(STUB))
@@ -296,12 +307,26 @@ class Fixture:
         )))
 
     def run(self, *args, exit_code=0, **env):
+        return self.run_entrypoint([LAUNCHER, *args], exit_code, env)
+
+    def run_entrypoint(self, command, exit_code, env):
         result = subprocess.run(
-            [LAUNCHER, *args], env=dict(self.env, **env), text=True, capture_output=True, timeout=15,
+            command, env=dict(self.env, **env), text=True, capture_output=True, timeout=15,
         )
         check(result.returncode == exit_code,
-              f'{args}: expected exit {exit_code}, got {result.returncode}\n{result.stdout}{result.stderr}')
+              f'{command}: expected exit {exit_code}, got {result.returncode}\n{result.stdout}{result.stderr}')
         return result
+
+    def install_dock(self):
+        launcher = self.home / '.local/bin/chrome-automation'
+        launcher.parent.mkdir(parents=True)
+        launcher.symlink_to(LAUNCHER)
+        app = self.home / 'Applications/Chrome Automation.app'
+        self.run_entrypoint(['sh', APP_INSTALLER, app], 0, {})
+        self.dock = app / 'Contents/MacOS/launcher'
+
+    def run_dock(self, exit_code=0, **env):
+        return self.run_entrypoint([self.dock], exit_code, env)
 
     def events(self, *names):
         return [event for line in self.log.read_text().splitlines()
@@ -333,8 +358,12 @@ def assert_visible(event, fixture):
     check('--no-startup-window' in flags, 'visible mode must wait for a background tab to open the first window')
     check(not any(arg.startswith('--headless') for arg in flags), 'visible mode must allow the owner to see Chrome')
     check('--restore-last-session' not in flags, 'visible mode must avoid requesting any startup windows')
+    assert_background_target(fixture)
+
+
+def assert_background_target(fixture):
     check(fixture.events('ws-connect') == [['ws-connect', ['127.0.0.1', 9222]]],
-          'each new visible instance must get a single window bootstrap on loopback')
+          'the launcher must bootstrap the visible window once on loopback')
     check(fixture.events('target') == [
         ['target', {'id': 1, 'method': 'Target.createTarget',
                     'params': {'url': 'about:blank', 'background': True}}],
@@ -584,19 +613,96 @@ def test_linux_start(fixture):
     check(launch[0] == 'google-chrome' and sorted(launch[1:]) == sorted([
         '--remote-debugging-port=9222', fixture.profile_flag,
     ]), 'Linux start must keep the previous Chrome arguments')
-    for mode in ('headless', 'visible', 'signin', 'stop', 'status'):
+    for mode in ('headless', 'visible', 'dock', 'signin', 'stop', 'status'):
         fixture.run(mode, exit_code=1)
     check(fixture.mutations() == [launch], 'a macOS-only mode changed Chrome state on Linux')
+
+def test_dock(fixture):
+    fixture.reset()
+    fixture.install_dock()
+    fixture.run_dock(CHROME_AUTOMATION_MODE='headless')
+    launches = fixture.mutations()
+    check(len(launches) == 1, f'Dock with no running Chrome must launch visible once: {launches}')
+    assert_visible(launches[0], fixture)
+
+    fixture.reset(processes={HEADLESS_PID: fixture.automation}, listener=HEADLESS_PID, ready=True)
+    fixture.run_dock()
+    term, launch = fixture.mutations()
+    check(term == ['kill', HEADLESS_PID, signal.SIGTERM], 'Dock must switch only our headless Chrome')
+    assert_visible(launch, fixture)
+
+    fixture.reset(processes={VISIBLE_PID: fixture.visible}, listener=VISIBLE_PID, ready=True)
+    running = fixture.state_path.read_text()
+    fixture.run_dock()
+    check(not fixture.mutations() and not fixture.events('ws-connect', 'target'),
+          'Dock must preserve the running visible instance and its tabs')
+    check(fixture.state_path.read_text() == running, 'Dock changed the running visible instance')
+
+    fixture.reset(processes={VISIBLE_PID: fixture.visible}, listener=VISIBLE_PID, ready=True,
+                  targets=[{'id': 'worker', 'type': 'service_worker'}])
+    fixture.run_dock()
+    check(not fixture.mutations(), 'Dock restarted the empty visible instance')
+    assert_background_target(fixture)
+
+    fixture.reset(processes={VISIBLE_PID: fixture.visible}, listener=VISIBLE_PID, ready=True,
+                  targets=[], websocket_failure='error')
+    fixture.run_dock(exit_code=1)
+    check(not fixture.mutations(), 'a failed Dock bootstrap stopped an existing visible instance')
+    assert_background_target(fixture)
+
+    unavailable = (
+        {'ready': False},
+        {'ready': True, 'page_discovery_fails': True},
+        {'ready': True, 'targets': {'type': 'page'}},
+    )
+    for readiness in unavailable:
+        fixture.reset(processes={VISIBLE_PID: fixture.visible}, listener=VISIBLE_PID, **readiness)
+        fixture.run_dock(exit_code=1)
+        check(not fixture.mutations() and not fixture.events('ws-connect', 'target'),
+              'Dock changed a visible instance whose readiness or pages could not be verified')
+
+    for variable in ('AE_SESSION', 'CLAUDECODE'):
+        fixture.reset(processes={HEADLESS_PID: fixture.automation}, listener=HEADLESS_PID, ready=True)
+        fixture.run_dock(exit_code=1, **{variable: 'agent'})
+        check(not fixture.mutations() and not fixture.events('ws-connect', 'target'),
+              f'{variable} allowed agent Dock use to change Chrome state')
+
+    old_windowed = fixture.command(fixture.profile_flag, '--remote-debugging-port=9222')
+    refusals = (
+        ('port', {HEADLESS_PID: fixture.automation}, OTHER_PID),
+        ('profile', {OTHER_PID: old_windowed}, None),
+    )
+    for reason, processes, listener in refusals:
+        fixture.reset(processes=processes, listener=listener, ready=True)
+        running = fixture.state_path.read_text()
+        previous_log = fixture.dock_log.read_text()
+        fixture.run_dock(exit_code=1)
+        check(not fixture.mutations() and not fixture.events('ws-connect', 'target'),
+              f'Dock opened or signalled Chrome despite a foreign {reason} holder')
+        check(fixture.state_path.read_text() == running, f'Dock changed state during {reason} refusal')
+        log = fixture.dock_log.read_text()
+        diagnostic = log[len(previous_log):]
+        check(log.startswith(previous_log) and reason in diagnostic.lower() and str(OTHER_PID) in diagnostic,
+              f'Dock must append the foreign {reason} refusal and its owner PID to dock.log')
+        notices = fixture.events('osascript')
+        check(len(notices) == 1, 'Dock must tell the owner about the refusal')
+        script = ' '.join(notices[0][1:-1]).lower()
+        check('display notification' in script and not any(
+            word in script for word in ('display alert', 'display dialog', 'activate')
+        ), 'Dock refusal must use a non-modal notification')
+        check(reason in notices[0][-1].lower() and str(OTHER_PID) in notices[0][-1],
+              'Dock notification must show which resource and PID caused refusal')
 
 
 check(LAUNCHER.is_file() and os.access(LAUNCHER, os.X_OK), f'missing executable launcher: {LAUNCHER}')
 with tempfile.TemporaryDirectory(prefix='test-chrome-automation-') as scratch:
     fixture = Fixture(Path(scratch))
+    test_dock(fixture)
     test_visible(fixture)
     test_visible_bootstrap_failure(fixture)
     test_start(fixture)
     test_stop(fixture)
     test_signin(fixture)
     test_linux_start(fixture)
-print('PASS: Chrome automation modes, ownership, graceful stop, and sign-in handoff')
+print('PASS: Chrome automation modes, ownership, graceful stop, sign-in handoff, and Dock behaviour')
 PY

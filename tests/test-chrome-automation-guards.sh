@@ -63,7 +63,9 @@ elif name == 'lsof':
 elif name == 'curl':
     if not (base / 'curl').read_text():
         sys.exit(1)
-    if '-o' not in sys.argv:
+    if sys.argv[-1].endswith('/json/list'):
+        print((base / 'targets').read_text())
+    elif '-o' not in sys.argv:
         print(json.dumps({{'webSocketDebuggerUrl': 'ws://127.0.0.1:9222/devtools/browser/x'}}))
 elif name == 'open':
     # What the machine looks like once the launch happened; {{marker}} is this launch's own switch.
@@ -159,7 +161,7 @@ with tempfile.TemporaryDirectory(prefix='chrome-guards-') as scratch:
         return ' '.join([str(pid), CHROME, *args])
 
     def case(label, mode, answers, exit_code=1, mutations=(), kernel=(CHROME, good), listener='', answers_http='',
-             after=None, records=None, killed=None, queue=(), **extra):
+             after=None, records=None, killed=None, queue=(), targets='[]', **extra):
         """kernel is the record for PID: (executable, argv), or None for one that cannot be read."""
         (base / 'calls').write_text('')
         (base / 'ps').write_text(json.dumps(answers))
@@ -167,6 +169,7 @@ with tempfile.TemporaryDirectory(prefix='chrome-guards-') as scratch:
         (base / 'curl').write_text(answers_http)
         (base / 'after').write_text(json.dumps(after or {}))
         (base / 'queue').write_text(json.dumps(list(queue)))
+        (base / 'targets').write_text(targets)
         table = {} if kernel is None else {str(PID): kernel}
         (base / 'kernel').write_text(json.dumps(dict(table, **(records or {}))))
         try:
@@ -249,6 +252,32 @@ with tempfile.TemporaryDirectory(prefix='chrome-guards-') as scratch:
     for mode in ('visible', 'signin'):
         case(f'{mode} after another instance replaced the validated one', mode,
              [ours, line(*headless, profile, pid=other)], records={str(other): (CHROME, good)})
+
+    # The Dock mode never restarts a running visible instance, and acts only on answers it understands.
+    for label, targets in (('no JSON', 'oops'), ('an object', '{}'), ('a list of strings', '["page"]'),
+                           ('a target without a type', '[{}]'), ('a null type', '[{"type":null}]'),
+                           ('an empty type', '[{"type":""}]'), ('a numeric type', '[{"type":1}]')):
+        case(f'dock with {label} as the page list', 'dock', [visible], kernel=(CHROME, windowless), listener=str(PID),
+             answers_http='ok', targets=targets, GUARD_SOCKET='replace')
+    case('dock beside a visible instance that has a page', 'dock', [visible], exit_code=0, kernel=(CHROME, windowless),
+         listener=str(PID), answers_http='ok', targets='[{"type":"page"}]', GUARD_SOCKET='replace')
+    # ps calls: the dock's own listing and the readiness check see ours; then the record changes before the attach.
+    case('dock when the empty visible instance changes before the attach', 'dock', [visible, ours],
+         kernel=None, listener=str(PID), answers_http='ok', GUARD_SOCKET='replace',
+         queue=[{PID: (CHROME, windowless)}, {PID: (CHROME, good)}])
+
+    # One listing decides what the Dock mode does, and no path of it signals a visible instance.
+    newcomer = line(*windowless[1:], pid=other)
+    case('dock when a visible instance appears after it saw none', 'dock', ['', visible], kernel=(CHROME, windowless),
+         killed=[])
+    case('dock when a visible instance appears while it replaces headless', 'dock', [ours, newcomer],
+         records={str(other): (CHROME, windowless)}, killed=[])
+    case('dock when the headless PID turns visible before the signal', 'dock', [ours, visible], kernel=None,
+         queue=[{PID: (CHROME, good)}, {PID: (CHROME, windowless)}], killed=[])
+    case('dock beside a headless and a visible instance', 'dock', [f'{ours}\n{newcomer}'],
+         records={str(other): (CHROME, windowless)}, killed=[])
+    case('dock beside two headless instances', 'dock', [f'{ours}\n{line(*headless, profile, pid=other)}'],
+         records={str(other): (CHROME, good)}, killed=[])
 
     marked = [*windowless, '{marker}']
     mine = {'ps': [line(*marked[1:])], 'kernel': {PID: (CHROME, marked)}}

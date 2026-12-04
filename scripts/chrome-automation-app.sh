@@ -1,8 +1,9 @@
 #!/bin/sh
-# Make the Dock app "Chrome Automation" run `chrome-automation signin` (macOS).
+# Make the Dock app "Chrome Automation" run `chrome-automation dock` (macOS):
+# the watchable visible mode, never headless.
 #
-# The app used to start Chrome on port 9222 with a window itself, so seats then
-# worked in a visible Chrome that could take focus. Run this once, by hand:
+# The app used to start Chrome on port 9222 with a window itself, which activated
+# it, so seat calls could then take the owner's focus. Run this once, by hand:
 # ./install does not run it. The new bundle is built and signed aside; the
 # current one is replaced only after that worked, and is kept as a backup.
 #
@@ -52,12 +53,17 @@ stage=$(mktemp -d "$state/stage.XXXXXX")
 
 cat >"$stage/launcher" <<'LAUNCHER'
 #!/bin/sh
-# Written by scripts/chrome-automation-app.sh. Opening this app is the owner asking to sign in.
-if ! out=$("$HOME/.local/bin/chrome-automation" signin 2>&1); then
-    osascript -e 'on run argv' -e 'display alert "Chrome Automation" message (item 1 of argv)' \
-        -e 'end run' "$out"
-    exit 1
-fi
+# Written by scripts/chrome-automation-app.sh. Opening this app is the owner asking to watch.
+# A Dock click has no terminal: the outcome goes to dock.log and to a notification,
+# which takes no focus.
+log="$HOME/.local/state/chrome-automation/dock.log"
+mkdir -p "${log%/*}"
+out=$("$HOME/.local/bin/chrome-automation" dock 2>&1)
+code=$?
+printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$out" >>"$log"
+osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Chrome Automation"' \
+    -e 'end run' "$out"
+exit "$code"
 LAUNCHER
 
 if cmp -s "$stage/launcher" "$app/Contents/MacOS/launcher" && codesign --verify "$app" 2>/dev/null; then

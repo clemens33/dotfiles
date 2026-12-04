@@ -4,9 +4,10 @@
 On macOS it runs headless by default: without a window, no tool call, page popup,
 dialog or CDP script can raise one or take the owner's focus. The visible mode is
 a Chrome the owner can watch, started without being activated; some calls still
-raise or focus it (README "Browser MCP servers"). Signing in is a separate session
-that only the owner starts: a window on the same profile with NO debugging port,
-so no seat can attach to it.
+raise or focus it (README "Browser MCP servers"). The Dock app runs `dock`, which
+asks for that visible instance and never restarts a running one. Signing in is a
+separate session that only the owner starts: a window on the same profile with NO
+debugging port, so no seat can attach to it.
 """
 
 import base64
@@ -31,8 +32,9 @@ PORT_FLAG = f"--remote-debugging-port={PORT}"
 # A random value of this switch, which Chrome ignores, marks the process one launch created.
 MARKER_FLAG = "--chrome-automation-launch="
 VERSION_URL = f"http://127.0.0.1:{PORT}/json/version"
+LIST_URL = f"http://127.0.0.1:{PORT}/json/list"
 RUN_MODES = ("headless", "visible")
-MODES = ("start", *RUN_MODES, "signin", "stop", "status")
+MODES = ("start", *RUN_MODES, "dock", "signin", "stop", "status")
 # RFC 6455: the fixed GUID of the handshake, and the most this client accepts.
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_LIMIT = 65536
@@ -78,7 +80,7 @@ def require_owner(mode):
     # A guard against accidental use by an agent, not an authorization boundary.
     if os.environ.get("AE_SESSION") or os.environ.get("CLAUDECODE"):
         raise Refused(f"`{mode}` puts a window on the owner's screen: only the owner runs it, "
-                      "from their own terminal (or the Dock app for `signin`).")
+                      "from their own terminal (the Dock app runs `dock`).")
 
 
 def run(*argv):
@@ -206,12 +208,29 @@ def serves(pid):
     return probe.returncode == 0
 
 
+def ask_devtools(url):
+    """The decoded JSON answer of our loopback port."""
+    answer = run("curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "2", url)
+    if answer.returncode:
+        raise Refused(f"cannot read {url}: {answer.stderr.strip()}")
+    try:
+        return json.loads(answer.stdout)
+    except ValueError as error:
+        raise Refused(f"{url} did not answer with JSON: {error}") from error
+
+
+def has_page():
+    targets = ask_devtools(LIST_URL)
+    # Without a type for every target, "no page" cannot be concluded.
+    if not (isinstance(targets, list) and all(
+            isinstance(target, dict) and isinstance(target.get("type"), str) and target["type"] for target in targets)):
+        raise Refused(f"unexpected answer from {LIST_URL}.")
+    return any(target.get("type") == "page" for target in targets)
+
+
 def debugger_path():
     """The path of the browser's WebSocket as the port reports it; host and port stay ours."""
-    answer = run("curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "2", VERSION_URL)
-    if answer.returncode:
-        raise Refused(f"cannot read {VERSION_URL}: {answer.stderr.strip()}")
-    path = urlsplit(json.loads(answer.stdout)["webSocketDebuggerUrl"]).path
+    path = urlsplit(ask_devtools(VERSION_URL)["webSocketDebuggerUrl"]).path
     if not re.fullmatch(r"/devtools/browser/[A-Za-z0-9-]+", path):
         raise Refused(f"unexpected DevTools WebSocket path {path!r}.")
     return path
@@ -402,6 +421,40 @@ def start(wanted=None):
     print(f"The automation Chrome runs {mode} on 127.0.0.1:{PORT}.")
 
 
+def dock():
+    """What the Dock app runs, for the owner: make the watchable instance available.
+    Unlike `visible` it never restarts a running visible instance, so its tabs stay,
+    and it does not activate it."""
+    ours, others = instances()
+    if others:
+        raise foreign(others)
+    if len(ours) > 1:
+        raise Refused(f"more than one automation Chrome runs ({names(ours)}); nothing changed. "
+                      "`chrome-debug stop` in a terminal stops them.")
+    pid, chrome = next(iter(ours.items()), (None, None))
+    if chrome is None or chrome.mode == "headless":
+        # Not start(): it lists again, and a named `visible` restarts a visible instance. Here
+        # end() signals only the instance of this listing, while its record is unchanged, and
+        # launch() never starts over a holder that appeared in the meantime.
+        if ours:
+            refuse_foreign_listener(ours)
+            end(ours)
+        launch("visible")
+        print(f"The automation Chrome runs visible on 127.0.0.1:{PORT}.")
+        return
+    refuse_foreign_listener(ours)
+    if not serves(pid):
+        raise Refused(f"the visible automation Chrome ({names(ours)}) does not serve port {PORT}. "
+                      "`chrome-debug visible` restarts it.")
+    if has_page():
+        print(f"The automation Chrome already runs visible (pid {pid}); nothing was restarted or activated. "
+              "Its window may lie behind your other windows.")
+    else:
+        # A failure here leaves the running instance alone: it was not this call that started it.
+        open_first_window(pid, chrome)
+        print(f"The visible automation Chrome (pid {pid}) had no page; opened a window for it.")
+
+
 def stop():
     ours, others = instances()
     if not ours:
@@ -505,11 +558,13 @@ def main(argv):
             timeout()  # refuse a nonsense duration or default mode before anything changes
             if mode in ("start", "signin"):
                 default_mode()
-            if mode == "signin":
+            if mode in ("dock", "signin"):
                 require_owner(mode)
             with lock(mode):
                 if mode == "stop":
                     stop()
+                elif mode == "dock":
+                    dock()
                 elif mode == "signin":
                     signin()
                 else:
