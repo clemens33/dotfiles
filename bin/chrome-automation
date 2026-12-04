@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+"""The only launcher of the automation Chrome on port 9222 (`chrome-debug`).
+
+On macOS it runs headless by default: without a window, no tool call, page popup,
+dialog or CDP script can raise one or take the owner's focus. The visible mode is
+a Chrome the owner can watch, started without being activated; some calls still
+raise or focus it (README "Browser MCP servers"). The Dock app runs `dock`, which
+asks for that visible instance and never restarts a running one. Signing in is a
+separate session that only the owner starts: a window on the same profile with NO
+debugging port, so no seat can attach to it.
+"""
+
+import base64
+from collections import namedtuple
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+PORT = 9222
+PORT_FLAG = f"--remote-debugging-port={PORT}"
+# A random value of this switch, which Chrome ignores, marks the process one launch created.
+MARKER_FLAG = "--chrome-automation-launch="
+VERSION_URL = f"http://127.0.0.1:{PORT}/json/version"
+LIST_URL = f"http://127.0.0.1:{PORT}/json/list"
+RUN_MODES = ("headless", "visible")
+MODES = ("start", *RUN_MODES, "dock", "signin", "stop", "status")
+# RFC 6455: the fixed GUID of the handshake, and the most this client accepts.
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_LIMIT = 65536
+
+
+class Refused(Exception):
+    """The requested change was not made, or did not finish; the message says why."""
+
+
+# A confirmed process of ours: its mode and the kernel's argument vector. Two records
+# that differ are two instances, even under one PID.
+Instance = namedtuple("Instance", "mode arguments")
+
+
+def profile():
+    return f"{os.environ['HOME']}/.chrome-automation"
+
+
+def profile_flag():
+    return f"--user-data-dir={profile()}"
+
+
+def timeout():
+    raw = os.environ.get("CHROME_AUTOMATION_TIMEOUT", "20")
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = 0
+    # NaN fails every comparison, so it is refused here too.
+    if not 0 < seconds <= 600:
+        raise Refused(f"CHROME_AUTOMATION_TIMEOUT must be above 0 and at most 600 seconds, not {raw!r}.")
+    return seconds
+
+
+def default_mode():
+    value = os.environ.get("CHROME_AUTOMATION_MODE") or "headless"
+    if value not in RUN_MODES:
+        raise Refused(f"CHROME_AUTOMATION_MODE must be headless or visible, not {value!r}.")
+    return value
+
+
+def require_owner(mode):
+    # A guard against accidental use by an agent, not an authorization boundary.
+    if os.environ.get("AE_SESSION") or os.environ.get("CLAUDECODE"):
+        raise Refused(f"`{mode}` puts a window on the owner's screen: only the owner runs it, "
+                      "from their own terminal (the Dock app runs `dock`).")
+
+
+def run(*argv):
+    return subprocess.run(argv, capture_output=True, text=True)
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + timeout()
+    while True:
+        if condition():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def holds_profile(flags):
+    """Loose on purpose: whatever names the profile keeps `start` away from it."""
+    return re.search(re.escape(f" {profile_flag()}") + r"/?(?= |$)", flags) is not None
+
+
+def run_mode(switches):
+    """headless, visible or None. Strict on purpose: profile and port each given once and
+    exactly, and exactly one of the two ways to start without a window."""
+    values = {}
+    for switch in switches:
+        name, equals, value = switch.partition("=")
+        # None marks a bare switch: `--no-startup-window=` is not `--no-startup-window`.
+        values.setdefault(name, []).append(value if equals else None)
+    if ("" in values or values.get("user-data-dir") != [profile()]
+            or values.get("remote-debugging-port") != [str(PORT)]):
+        return None
+    headless, windowless = values.get("headless"), values.get("no-startup-window")
+    if headless == ["new"] and windowless is None:
+        return "headless"
+    if headless is None and windowless == [None]:
+        return "visible"
+    return None
+
+
+def listing_mode(flags):
+    """The mode as the ps command line shows it: a value runs up to the next " --"."""
+    head, *switches = flags.rstrip().split(" --")
+    return None if head else run_mode(switches)
+
+
+def kernel_record(pid):
+    """(executable, arguments) as the kernel holds them (macOS KERN_PROCARGS2), or None."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    name = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(os.sysconf("SC_ARG_MAX"))
+    buffer = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(name, 3, buffer, ctypes.byref(size), None, ctypes.c_size_t(0)):
+        return None
+    # argc, the executable path, NUL padding, the arguments (each NUL ended), the environment.
+    data = buffer.raw[:size.value]
+    count = int.from_bytes(data[:4], sys.byteorder)
+    executable, _, rest = data[4:].partition(b"\0")
+    arguments = rest.lstrip(b"\0").split(b"\0")
+    if not 0 < count < len(arguments):
+        return None
+    return os.fsdecode(executable), [os.fsdecode(argument) for argument in arguments[:count]]
+
+
+def kernel_instance(pid):
+    """ps joins arguments with spaces, so one argument can imitate several switches.
+
+    Only the kernel's record, the executable and the separate arguments, makes a
+    process ours. A record it cannot give (gone, not readable) confirms nothing.
+    """
+    record = kernel_record(pid)
+    if record is None:
+        return None
+    executable, (program, *arguments) = record
+    if executable != CHROME or program != CHROME or not all(a.startswith("--") for a in arguments):
+        return None
+    mode = run_mode([a[2:] for a in arguments])
+    return Instance(mode, tuple(arguments)) if mode else None
+
+
+def instances():
+    """Chrome main processes on the profile: ({pid: Instance} of ours, [pids of all others])."""
+    # -ww: never cut the command line, which decides what may be signalled.
+    listing = run("ps", "-axww", "-o", "pid=,command=")
+    if listing.returncode:
+        raise Refused(f"cannot list processes: {listing.stderr.strip()}")
+    ours, others = {}, []
+    for line in listing.stdout.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        command = command.lstrip()
+        if not command.startswith(CHROME + " "):
+            continue
+        flags = command[len(CHROME):]
+        # Helpers carry --type= and share the profile flag.
+        if " --type=" in flags or not holds_profile(flags):
+            continue
+        mode = listing_mode(flags)
+        confirmed = kernel_instance(int(pid)) if mode else None
+        if confirmed and confirmed.mode == mode:
+            ours[int(pid)] = confirmed
+        else:
+            others.append(int(pid))
+    return ours, others
+
+
+def holders():
+    """Every main process on the profile, whoever it belongs to."""
+    ours, others = instances()
+    return {*ours, *others}
+
+
+def port_owners():
+    listing = run("lsof", "-nP", "-t", f"-iTCP:{PORT}", "-sTCP:LISTEN")
+    # lsof exits 1 without output when nothing listens.
+    if listing.returncode not in (0, 1):
+        raise Refused(f"cannot inspect port {PORT}: {listing.stderr.strip()}")
+    return {int(pid) for pid in listing.stdout.split()}
+
+
+def serves(pid):
+    """The port belongs to this process alone and answers as a DevTools endpoint."""
+    if port_owners() != {pid}:
+        return False
+    probe = run("curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "2", "-o", os.devnull, VERSION_URL)
+    return probe.returncode == 0
+
+
+def ask_devtools(url):
+    """The decoded JSON answer of our loopback port."""
+    answer = run("curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "2", url)
+    if answer.returncode:
+        raise Refused(f"cannot read {url}: {answer.stderr.strip()}")
+    try:
+        return json.loads(answer.stdout)
+    except ValueError as error:
+        raise Refused(f"{url} did not answer with JSON: {error}") from error
+
+
+def has_page():
+    targets = ask_devtools(LIST_URL)
+    # Without a type for every target, "no page" cannot be concluded.
+    if not (isinstance(targets, list) and all(
+            isinstance(target, dict) and isinstance(target.get("type"), str) and target["type"] for target in targets)):
+        raise Refused(f"unexpected answer from {LIST_URL}.")
+    return any(target.get("type") == "page" for target in targets)
+
+
+def debugger_path():
+    """The path of the browser's WebSocket as the port reports it; host and port stay ours."""
+    path = urlsplit(ask_devtools(VERSION_URL)["webSocketDebuggerUrl"]).path
+    if not re.fullmatch(r"/devtools/browser/[A-Za-z0-9-]+", path):
+        raise Refused(f"unexpected DevTools WebSocket path {path!r}.")
+    return path
+
+
+def create_background_window(path):
+    """One Target.createTarget (about:blank, background) over a minimal WebSocket client.
+
+    Standard library only, 127.0.0.1 only, one deadline, bounded reads, no page content.
+    """
+    deadline = time.monotonic() + timeout()
+    received = bytearray()
+    sock = socket.create_connection(("127.0.0.1", PORT), timeout=timeout())
+
+    def wait():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Refused("DevTools did not answer in time.")
+        sock.settimeout(left)
+
+    def fill():
+        wait()
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise Refused("DevTools closed the connection.")
+        received.extend(chunk)
+
+    def take(count):
+        while len(received) < count:
+            fill()
+        data = bytes(received[:count])
+        del received[:count]
+        return data
+
+    try:
+        key = base64.b64encode(os.urandom(16)).decode()
+        wait()
+        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                      "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        while b"\r\n\r\n" not in received:
+            if len(received) > WS_LIMIT:
+                raise Refused("DevTools sent an oversized upgrade answer.")
+            fill()
+        # Frames may arrive in the same read as the headers: keep what follows them.
+        head = take(received.index(b"\r\n\r\n") + 4)
+        status, *fields = head.rstrip().split(b"\r\n")
+        headers = {name.strip().lower(): value.strip() for name, _, value in (f.partition(b":") for f in fields)}
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest())
+        if status.split()[1:2] != [b"101"] or headers.get(b"sec-websocket-accept") != accept:
+            raise Refused("DevTools refused the WebSocket upgrade.")
+
+        command = json.dumps({"id": 1, "method": "Target.createTarget",
+                              "params": {"url": "about:blank", "background": True}},
+                             separators=(",", ":")).encode()
+        mask = os.urandom(4)
+        wait()
+        # One final, masked text frame; the command is shorter than 126 bytes.
+        sock.sendall(bytes([0x81, 0x80 | len(command)]) + mask
+                     + bytes(byte ^ mask[i % 4] for i, byte in enumerate(command)))
+        while True:
+            first, second = take(2)
+            length = second & 0x7F
+            if length >= 126:
+                length = int.from_bytes(take(2 if length == 126 else 8), "big")
+            # Whole text, ping or pong frames without extension bits, unmasked and of a sane
+            # size; anything else, a close frame included, ends the attempt.
+            if first not in (0x81, 0x89, 0x8A) or second & 0x80 or length > WS_LIMIT:
+                raise Refused("DevTools sent an unexpected frame.")
+            payload = take(length)
+            if first != 0x81:
+                continue
+            reply = json.loads(payload)
+            if not isinstance(reply, dict) or reply.get("id") != 1:
+                continue  # an event, not the answer
+            result = reply.get("result")
+            target = result.get("targetId") if isinstance(result, dict) else None
+            if "error" in reply or not isinstance(target, str) or not target:
+                raise Refused(f"DevTools did not create the window: {reply.get('error')}")
+            return
+    finally:
+        sock.close()
+
+
+def open_first_window(pid, chrome):
+    """While a visible instance has no window, a seat's first foreground new_page takes
+    focus, so the launcher opens one itself, in the background (README)."""
+
+    def still_listening():
+        if instances()[0].get(pid) != chrome or port_owners() != {pid}:
+            raise Refused(f"port {PORT} no longer belongs to the launched Chrome (pid {pid}).")
+
+    try:
+        still_listening()
+        path = debugger_path()
+        still_listening()
+        create_background_window(path)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refused(f"cannot open the first window: {error}") from error
+
+
+def names(pids):
+    return "pid " + ", ".join(map(str, sorted(pids)))
+
+
+def foreign(pids):
+    return Refused(f"another Chrome holds the automation profile ({names(pids)}), for example a window. "
+                   "Quit that Chrome yourself (Cmd+Q), then run `chrome-debug` again.")
+
+
+def refuse_foreign_listener(ours):
+    """Nothing is stopped or opened while another process owns the port."""
+    owners = port_owners() - set(ours)
+    if owners:
+        raise Refused(f"port {PORT} is in use by another process ({names(owners)}); nothing changed.")
+
+
+def require_free_profile():
+    """Right before a launch: `open -n` beside a holder would hand it the request."""
+    pids = holders()
+    if pids:
+        raise foreign(pids)
+
+
+def launch(mode):
+    """Starts an instance of ours on a free profile and port."""
+    refuse_foreign_listener(())
+    require_free_profile()
+    if mode == "headless":
+        flags = ("--headless=new", PORT_FLAG, profile_flag(), "--restore-last-session", "--window-size=1440,900")
+    else:
+        # Without a startup window Chrome does not activate itself (measured, README).
+        flags = (PORT_FLAG, profile_flag(), "--no-startup-window")
+    marker = MARKER_FLAG + os.urandom(16).hex()
+
+    def launched():
+        """What this launch created: only that may be attached to or rolled back."""
+        return {pid: chrome for pid, chrome in instances()[0].items()
+                if chrome.mode == mode and marker in chrome.arguments}
+
+    seen = {}
+
+    def appeared():
+        seen.update(launched())
+        return len(seen) == 1
+
+    try:
+        result = run("open", "-nga", "Google Chrome", "--args", *flags, marker)
+        if result.returncode:
+            raise Refused(f"open failed: {result.stderr.strip()}")
+        if not wait_until(appeared):
+            raise Refused(f"the {mode} Chrome did not appear within {timeout():g} s. See `chrome-debug status`.")
+        ((pid, chrome),) = seen.items()
+        if not wait_until(lambda: instances()[0].get(pid) == chrome and serves(pid)):
+            raise Refused(f"the {mode} Chrome (pid {pid}) was not ready on port {PORT} after {timeout():g} s. "
+                          "See `chrome-debug status`.")
+        if mode == "visible":
+            open_first_window(pid, chrome)
+    except BaseException:  # Ctrl-C too: a visible instance must not stay without a window
+        left = launched() if mode == "visible" else {}
+        if left:
+            print("chrome-automation: stopping the visible instance that has no window.", file=sys.stderr)
+            end(left)
+        raise
+
+
+def start(wanted=None):
+    """Without a wanted mode, only make sure an instance runs; a named mode switches to it."""
+    ours, others = instances()
+    if others:
+        raise foreign(others)
+    # Naming `visible` also restarts a visible instance: that clears an earlier activation.
+    if ours and (wanted is None or (wanted == "headless" and {c.mode for c in ours.values()} == {"headless"})):
+        pid, chrome = next(iter(ours.items()))
+        if not serves(pid):
+            raise Refused(f"the {chrome.mode} automation Chrome ({names(ours)}) does not serve port {PORT}. "
+                          "Run `chrome-debug stop`, then `chrome-debug`.")
+        print(f"The automation Chrome already runs {chrome.mode} on 127.0.0.1:{PORT} (pid {pid}). "
+              "`chrome-debug headless` or `chrome-debug visible` switches.")
+        return
+    mode = wanted or default_mode()
+    if mode == "visible":
+        require_owner(mode)
+    if ours:
+        refuse_foreign_listener(ours)
+        end(ours)
+    launch(mode)
+    print(f"The automation Chrome runs {mode} on 127.0.0.1:{PORT}.")
+
+
+def dock():
+    """What the Dock app runs, for the owner: make the watchable instance available.
+    Unlike `visible` it never restarts a running visible instance, so its tabs stay,
+    and it does not activate it."""
+    ours, others = instances()
+    if others:
+        raise foreign(others)
+    if len(ours) > 1:
+        raise Refused(f"more than one automation Chrome runs ({names(ours)}); nothing changed. "
+                      "`chrome-debug stop` in a terminal stops them.")
+    pid, chrome = next(iter(ours.items()), (None, None))
+    if chrome is None or chrome.mode == "headless":
+        # Not start(): it lists again, and a named `visible` restarts a visible instance. Here
+        # end() signals only the instance of this listing, while its record is unchanged, and
+        # launch() never starts over a holder that appeared in the meantime.
+        if ours:
+            refuse_foreign_listener(ours)
+            end(ours)
+        launch("visible")
+        print(f"The automation Chrome runs visible on 127.0.0.1:{PORT}.")
+        return
+    refuse_foreign_listener(ours)
+    if not serves(pid):
+        raise Refused(f"the visible automation Chrome ({names(ours)}) does not serve port {PORT}. "
+                      "`chrome-debug visible` restarts it.")
+    if has_page():
+        print(f"The automation Chrome already runs visible (pid {pid}); nothing was restarted or activated. "
+              "Its window may lie behind your other windows.")
+    else:
+        # A failure here leaves the running instance alone: it was not this call that started it.
+        open_first_window(pid, chrome)
+        print(f"The visible automation Chrome (pid {pid}) had no page; opened a window for it.")
+
+
+def stop():
+    ours, others = instances()
+    if not ours:
+        if others:
+            raise foreign(others)
+        print("The automation Chrome is not running.")
+        return
+    end(ours)
+
+
+def end(targets):
+    """SIGTERM exactly these confirmed instances, {pid: Instance}, and wait until they are gone."""
+    for pid, chrome in targets.items():
+        # Read the record again right before the signal: the PID may have been reused.
+        if instances()[0].get(pid) != chrome:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    # A process on its way out may stop being confirmed before it is gone.
+    if not wait_until(lambda: not set(targets) & holders()):
+        raise Refused(f"the automation Chrome ({names(targets)}) did not exit within {timeout():g} s of SIGTERM.")
+    print("Stopped the automation Chrome.")
+
+
+def signin():
+    ours, others = instances()
+    if others:
+        raise foreign(others)
+    previous = next((chrome.mode for chrome in ours.values()), None)
+    refuse_foreign_listener(ours)  # the instance could not come back afterwards
+    if ours:
+        end(ours)
+    require_free_profile()
+    print("Opening the sign-in window. It has no debugging port. Quit it with Cmd+Q to return to automation.",
+          flush=True)
+    # -W returns when this Chrome instance quits.
+    window = run("open", "-W", "-na", "Google Chrome", "--args", profile_flag(), "--restore-last-session")
+    if not wait_until(lambda: not holders()):
+        raise Refused("a Chrome still holds the automation profile. Quit it, then run `chrome-debug`.")
+    start(previous)
+    if window.returncode:
+        raise Refused(f"the sign-in window did not open: {window.stderr.strip()}")
+
+
+def status():
+    ours, others = instances()
+    for pid, chrome in ours.items():
+        state = "ready" if serves(pid) else "NOT ready"
+        print(f"{chrome.mode} (pid {pid}), port {PORT} {state}")
+    if others:
+        print(f"another Chrome holds the automation profile ({names(others)})")
+    if not ours and not others:
+        print("stopped")
+
+
+def lock(mode):
+    """One start, switch, stop or sign-in at a time; sign-in holds it until its window is quit."""
+    directory = Path(os.environ["HOME"], ".local/state/chrome-automation")
+    directory.mkdir(parents=True, exist_ok=True)
+    handle = open(directory / "lock", "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.seek(0)
+        holder = handle.read().strip() or "unknown"
+        raise Refused(f"another chrome-automation operation is running ({holder}); try again when it ends.")
+    handle.truncate(0)
+    handle.write(f"{mode}, pid {os.getpid()}\n")
+    handle.flush()
+    return handle
+
+
+def start_elsewhere():
+    """Linux and WSL keep the previous chrome-debug launch."""
+    child = subprocess.Popen(["google-chrome", PORT_FLAG, profile_flag()], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        # A running Chrome takes the request over and this process exits at once.
+        code = child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        return
+    if code:
+        raise Refused(f"google-chrome exited with status {code}.")
+
+
+def main(argv):
+    mode = argv[0] if argv else "start"
+    if len(argv) > 1 or mode not in MODES:
+        print(f"Usage: chrome-automation [{'|'.join(MODES)}]", file=sys.stderr)
+        return 2
+    try:
+        if run("uname", "-s").stdout.strip() != "Darwin":
+            if mode != "start":
+                raise Refused(f"`{mode}` works on macOS only.")
+            start_elsewhere()
+        elif mode == "status":
+            status()
+        else:
+            timeout()  # refuse a nonsense duration or default mode before anything changes
+            if mode in ("start", "signin"):
+                default_mode()
+            if mode in ("dock", "signin"):
+                require_owner(mode)
+            with lock(mode):
+                if mode == "stop":
+                    stop()
+                elif mode == "dock":
+                    dock()
+                elif mode == "signin":
+                    signin()
+                else:
+                    start(None if mode == "start" else mode)
+    except (Refused, OSError) as error:
+        print(f"chrome-automation: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -400,15 +400,114 @@ Playwright keeps automatically named artifacts out of Git workspaces in
 `~/.local/share/ae/playwright-output/<UTC>-<session>-<seat>-<pid>/` and prunes
 launch directories older than 14 days. Explicit filenames still resolve against the workspace.
 
-Neither server may take focus on macOS (2026-11-20). `playwright` runs
-`--headless`. `chrome-debug` starts the automation Chrome with
-`open -nga ... --no-startup-window`, because `-g` alone does not stop Chrome
-from activating itself: the instance starts without a window, and the first
-`new_page` with `background=true` opens one without taking focus. A
-`chrome-devtools` agent opens tabs with `new_page` `background=true` and no
-`isolatedContext` (chrome-devtools-mcp 1.8.0 drops `background` for an isolated
-context) and calls `select_page` without `bringToFront`. A manual SSO login
-needs a Dock click on the second Chrome icon to open a window (not verified).
+`playwright` runs `--headless`. The automation Chrome on port 9222 is headless
+by default on macOS too (2026-12-03): without a window, no tool call, popup or
+dialog can take your focus or raise a window over your work. In a live run on a
+throwaway profile (2026-12-04) the headless start, a foreground `new_page`,
+`bringToFront`, `window.open`, an alert and a `target=_blank` click opened no
+window. A visible mode lets you watch the seats, but it cannot promise that (see
+below).
+
+`bin/chrome-automation` is the only launcher, and the fish function
+`chrome-debug` calls it. In another shell, run `chrome-automation` with the same
+arguments. Never start Chrome with `--remote-debugging-port` any
+other way.
+
+| Command | Effect on macOS |
+|---|---|
+| `chrome-debug` (or `chrome-debug start`) | Makes sure the automation Chrome runs. If none runs, starts the default mode: headless, or what `CHROME_AUTOMATION_MODE` names (`headless` or `visible`). A running instance keeps its mode. |
+| `chrome-debug headless` | Switches to headless. Nothing to do when it already runs headless. |
+| `chrome-debug visible` | For you only. Starts a watchable instance that has not been the front app, or restarts the running one into it, and opens its first window in the background. |
+| `chrome-debug dock` | For you only. What the Dock app "Chrome Automation" runs: it brings up the visible mode and never restarts a running visible instance (see below). |
+| `chrome-debug signin` | For you only. Stops the instance and opens a window on the same profile without a debugging port, so no seat can attach. Quit it with Cmd+Q: the mode that ran before starts again. |
+| `chrome-debug stop` | Stops the instance with SIGTERM. |
+| `chrome-debug status` | Names the mode and the process, and changes nothing. |
+
+`visible`, `dock` and `signin` are refused when `AE_SESSION` or `CLAUDECODE` is
+set, and so is a bare start that would launch visible because of
+`CHROME_AUTOMATION_MODE`: a guard against accidental use, not an authorization
+boundary. Switching, stop and signin signal only an instance that both `ps` and
+the kernel's process record identify as ours, and only while that record is
+unchanged. Any other Chrome on the profile, such as a window you opened without
+these commands, is refused and never signalled.
+
+#### Dock app "Chrome Automation"
+
+A click on the Dock entry asks to watch, so it opens the visible mode, never
+headless. `CHROME_AUTOMATION_MODE` has no effect on it.
+
+| State at the click | What happens |
+|---|---|
+| Nothing runs | Starts the visible mode. |
+| Our headless instance runs | Stops it and starts the visible mode. Its open tabs are lost, and a seat in the middle of a task loses its pages. |
+| Our visible instance runs and has a page | Nothing is restarted or activated, and all tabs stay. Its window can lie behind your other windows; you find it yourself. A click into it makes it the front app (see below for what seats can do after that). |
+| Our visible instance runs without a page | Opens a window with an empty tab through the debugging port. If that fails, the instance stays. |
+| Our visible instance runs but does not answer on the port | Refused. Nothing is restarted; `chrome-debug visible` in a terminal restarts it. |
+| More than one instance of ours runs | Refused. Nothing is signalled; `chrome-debug stop` in a terminal stops them. |
+| Another Chrome holds port 9222 or the profile | Refused. Nothing is signalled. |
+
+The click acts on one look at the processes: it never signals a visible
+instance, and it replaces a headless one only while that process is unchanged.
+
+A Dock click has no terminal. Every outcome goes to
+`~/.local/state/chrome-automation/dock.log` and to a macOS notification. If macOS
+shows no notification, read the log.
+
+#### Visible mode: what can still raise or focus
+
+After each start of this mode the launcher opens one window with an empty tab
+itself, through the debugging port (`Target.createTarget` with `background`). In
+live runs on throwaway profiles (2026-12-04) neither the start nor this window
+took focus. Where the window lands is not guaranteed. In three runs the new
+profile also opened a second window (in two of them Chrome listed its search
+engine choice page), and the windows came up directly under the front window,
+above the others. In one run with other launch switches, among them one that
+suppresses that page, the single window came up behind all others. The cause of
+the difference is not established. The reason for the launcher's window: while
+none exists, a seat's `new_page` without `background=true` takes focus
+(measured, 149 ms), and seats often omit it. The port listens before the window
+exists, so wait until `chrome-debug visible` has finished before you send seats
+to work. If the start fails or you press Ctrl-C, the launcher stops the instance
+that carries this start's random `--chrome-automation-launch` switch, and
+signals no other. If you interrupt before Chrome has appeared, check
+`chrome-debug status`. A restart into visible mode does not bring back tabs.
+
+The following was measured on throwaway profiles with chrome-devtools-mcp 1.8.0
+(the base pin), Chrome 158. While the instance has never been the front app:
+
+| Effect | Cases |
+|---|---|
+| Quiet | the launch; connect and `list_pages`; `new_page` with `background=true`, also when it creates the first window; `select_page` without `bringToFront`; navigate, snapshot, screenshots, click, fill, type, press, hover, evaluate, wait, resize, emulate, `close_page`; an alert on an inactive tab; also while minimized: `list_pages`, snapshot, screenshot, navigate, `select_page` and `new_page background=true` |
+| Raises its window to just under your front window, without focus | `new_page` without `background` or with `false` when a window exists; `new_page` with `isolatedContext`; `select_page` with `bringToFront=true`; a `target=_blank` click; `window.open`; an alert on the active tab |
+| Takes focus | `new_page` without `background=true` while no window exists, for example after every window of the instance is gone again |
+
+The `-rec` pin (1.14.0 with `--background-new-pages`) kept every `new_page`
+quiet, but `bringToFront`, `target=_blank` and `window.open` still raised.
+
+Once the instance has been the front app (measured with one that started with a
+window; clicking into the window or Chrome's own Dock icon, not the "Chrome
+Automation" entry, activates it the same way), `new_page` without `background`,
+`select_page` with `bringToFront=true` and a `target=_blank` click take focus.
+`new_page background=true`, a screenshot and evaluate stayed quiet. To get the
+quiet state back, run `chrome-debug visible` again, or `chrome-debug headless`.
+
+Not measured: the click on the Dock entry itself and its notification (the
+generated launcher ran once, from a test copy of the app with another port and
+one more Chrome switch), other calls after activation, alerts and `window.open`
+after activation, 1.14.0 after activation, your real profile and its startup
+settings, Spaces, full-screen apps and several displays.
+
+#### First use and limits
+
+One-time change on a Mac that ran the older launchers: run `./install`, quit a
+windowed automation Chrome that the old Dock app started (Cmd+Q), run
+`scripts/chrome-automation-app.sh` so that the Dock app "Chrome Automation" runs
+`chrome-automation dock`, then run `chrome-debug`. Sign in with `chrome-debug
+signin` in a terminal. An instance that the former `chrome-debug` started counts
+as visible mode. Sign-in kept across the modes and MIC Conditional Access in
+headless Chrome: not verified. On Linux and WSL `chrome-debug` starts a windowed
+Chrome with the port, as before, and `headless`, `visible`, `dock`, `signin`,
+`stop` and `status` are macOS only.
 
 Playwright is also off where a project `.mcp.json` declares it: `claude/settings.json`
 sets `disabledMcpjsonServers: ["playwright"]` for all three Claude homes. The
