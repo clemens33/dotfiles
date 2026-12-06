@@ -1,0 +1,179 @@
+#!/usr/bin/env node
+// Stdio guard in front of the chrome-devtools MCP server that drives the signed-in
+// WATCH browser (port 9222). It keeps that browser from being raised over the owner's
+// work by the two chrome-devtools-mcp 1.8.0 calls that do it on purpose:
+//
+//   new_page    `background` is forced to true. `isolatedContext` is refused with a tool
+//               error: 1.8.0 ignores `background` for an isolated context, so the page
+//               would open in the foreground. Use chrome-devtools-headless for those.
+//   select_page `bringToFront` is removed.
+//
+// Usage: ae-browser-watch-guard <server command> [arguments...]
+//
+// Every other client frame and every server frame reaches its destination as the same
+// bytes. The guard does not rewrite tools/list: the schemas still advertise `background`
+// and `bringToFront`. Not covered: page-generated popups, alerts, window.open and
+// target=_blank, and every tool other than these two (README "Browser MCP servers").
+'use strict';
+const {spawn} = require('node:child_process');
+const {setTimeout: delay} = require('node:timers/promises');
+
+const CLIENT_FRAME_BYTES = 16 * 1024 * 1024;
+const SERVER_FRAME_BYTES = 32 * 1024 * 1024;
+const GUARDED = new Set(['new_page', 'select_page']);
+
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const guardedCall = message => isObject(message) && message.method === 'tools/call' &&
+  isObject(message.params) && GUARDED.has(message.params.name);
+
+function toolError(id, text) {
+  return {jsonrpc: '2.0', id, result: {content: [{type: 'text', text}], isError: true}};
+}
+
+// What to do with one client message: {forward} a message, {reply} locally, or {drop}.
+function inspect(message) {
+  if (!guardedCall(message)) return {forward: message};
+  const {name} = message.params;
+  const args = message.params.arguments;
+  const refuse = text => (message.id === undefined || message.id === null ? {drop: true}
+    : {reply: toolError(message.id, text)});
+  if (name === 'select_page') {
+    if (isObject(args)) delete args.bringToFront;
+    return {forward: message};
+  }
+  // Omitted arguments are the server's to reject; present ones must be an object (null is not).
+  if (args !== undefined && !isObject(args)) {
+    return refuse('new_page needs an object as its arguments.');
+  }
+  if (isObject(args) && Object.hasOwn(args, 'isolatedContext')) {
+    return refuse('This browser is the owner\'s signed-in watch browser: an isolated context would open ' +
+      'a foreground window here. Use the chrome-devtools-headless server for isolated pages.');
+  }
+  message.params.arguments = {...(isObject(args) ? args : {}), background: true};
+  return {forward: message};
+}
+
+// Complete newline-ended frames, each at most `limit` bytes with its newline. The parts of the
+// frame being read are only joined once it is complete, so a long frame costs one copy.
+async function* frames(stream, limit) {
+  let parts = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    for (let start = 0; start < chunk.length;) {
+      const newline = chunk.indexOf(0x0a, start);
+      const end = newline === -1 ? chunk.length : newline + 1;
+      size += end - start;
+      if (size > limit) throw new Error(`frame exceeds ${limit} bytes`);
+      parts.push(chunk.subarray(start, end));
+      start = end;
+      if (newline !== -1) {
+        yield parts.length === 1 ? parts[0] : Buffer.concat(parts, size);
+        parts = [];
+        size = 0;
+      }
+    }
+  }
+  if (size) yield Buffer.concat(parts, size);
+}
+
+const within = (promise, ms) => Promise.race([promise.then(() => true), delay(ms, undefined, {ref: false}).then(() => false)]);
+
+async function write(stream, data) {
+  if (!stream.write(data) && !stream.destroyed) {
+    await new Promise(resolve => {
+      const done = () => { stream.off('drain', done); stream.off('close', done); resolve(); };
+      stream.once('drain', done);
+      stream.once('close', done);
+    });
+  }
+}
+
+function parse(frame) {
+  try {
+    return JSON.parse(frame.toString('utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+async function run(command) {
+  const child = spawn(command[0], command.slice(1), {detached: true, stdio: ['pipe', 'pipe', 'inherit']});
+  const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({code, signal})));
+  let ending = false;
+  let requestStop;
+  const stopRequested = new Promise(resolve => { requestStop = resolve; });
+  const fail = reason => {
+    if (!process.exitCode) { console.error(`ae-browser-watch-guard: ${reason}`); process.exitCode = 1; }
+    end();
+  };
+  const killGroup = signal => { try { process.kill(-child.pid, signal); } catch { /* gone */ } };
+  function end() {
+    if (ending) return;
+    ending = true;
+    requestStop();
+    process.stdin.destroy();
+    child.stdin.end();
+  }
+  child.on('error', error => fail(`could not start ${command[0]}: ${error.message}`));
+  child.stdin.on('error', () => end());
+  process.stdout.on('error', () => end());
+  process.on('SIGINT', () => { process.exitCode = 130; end(); });
+  process.on('SIGTERM', () => { process.exitCode = 143; end(); });
+
+  const client = (async () => {
+    try {
+      for await (const frame of frames(process.stdin, CLIENT_FRAME_BYTES)) {
+        if (ending) break;
+        const message = parse(frame);
+        // A batch is not part of the MCP versions in use: a guarded call inside one ends the connection.
+        if (Array.isArray(message) && message.some(guardedCall)) throw new Error('batched guarded call');
+        const verdict = message === undefined ? {forward: undefined} : inspect(message);
+        if (verdict.reply) await write(process.stdout, JSON.stringify(verdict.reply) + '\n');
+        else if (!verdict.drop) {
+          const changed = verdict.forward !== message || guardedCall(message);
+          await write(child.stdin, changed ? Buffer.from(JSON.stringify(verdict.forward) + '\n') : frame);
+        }
+      }
+      end();
+    } catch (error) {
+      if (!ending) fail(`client transport: ${error.message}`);
+    }
+  })();
+
+  const server = (async () => {
+    try {
+      for await (const frame of frames(child.stdout, SERVER_FRAME_BYTES)) await write(process.stdout, frame);
+    } catch (error) {
+      if (!ending) fail(`server transport: ${error.message}`);
+    }
+  })();
+
+  // Either the server ended on its own, or something asked us to stop: then it gets the grace
+  // time to exit after EOF, then SIGTERM, then SIGKILL, so an idle or stuck server never stays.
+  await Promise.race([closed, stopRequested]);
+  end();
+  if (!await within(closed, 1500)) {
+    killGroup('SIGTERM');
+    if (!await within(closed, 1500)) {
+      killGroup('SIGKILL');
+      child.stdout.destroy();
+      await within(closed, 1500);
+    }
+  }
+  // The server may have left helpers behind in its group.
+  killGroup('SIGTERM');
+  await within(Promise.all([client, server]), 1500);
+  killGroup('SIGKILL');
+  const exit = await Promise.race([closed, delay(0, undefined, {ref: false}).then(() => ({code: null}))]);
+  process.stdout.end();
+  if (!process.exitCode) process.exitCode = exit.code ?? 1;
+}
+
+if (process.argv.length < 3) {
+  console.error('Usage: ae-browser-watch-guard <server command> [arguments...]');
+  process.exit(2);
+}
+run(process.argv.slice(2)).catch(error => {
+  console.error(`ae-browser-watch-guard: ${error.message}`);
+  process.exit(1);
+});

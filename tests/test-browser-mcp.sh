@@ -49,8 +49,13 @@ jq_true() { # jq_true <file> <filter...>
 # The pre-change definition of chrome-devtools, byte for byte as a value.
 CD_DEF='{"type":"stdio","command":"npx","args":["-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"],"env":{}}'
 PW_DEF='{"command":"ae-browser-rec","args":["playwright-base"],"env":{"DISPLAY":""}}'
-# The same pin as a command array (opencode shape) and as TOML args (codex).
-CD_CMD='["npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"]'
+# Three browsers (2026-12-06): the signed-in watch browser's server runs behind the focus guard, the
+# headless one beside it on :9223. codex stays on the pre-change definition until its entry is decided.
+CD_GUARDED='{"type":"stdio","command":"ae-browser-watch-guard","args":["npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"],"env":{}}'
+CD_HEADLESS='{"type":"stdio","command":"npx","args":["-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9223","--no-usage-statistics","--no-performance-crux"],"env":{}}'
+# The same pins as command arrays (opencode shape).
+CD_CMD='["ae-browser-watch-guard","npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"]'
+CD_HEADLESS_CMD='["npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9223","--no-usage-statistics","--no-performance-crux"]'
 CD_ARGS='["-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"]'
 
 SOURCE=$ROOT/claude/mcpServers.json
@@ -65,10 +70,12 @@ check 'claude/mcpServers.json is {}' jq_true "$SOURCE" '. == {}'
 
 check 'claude/browser-mcp.json is JSON with only the mcpServers key' \
     jq_true "$OPTIN" 'keys == ["mcpServers"]'
-check 'claude/browser-mcp.json holds exactly chrome-devtools and playwright' \
-    jq_true "$OPTIN" '.mcpServers | keys == ["chrome-devtools", "playwright"]'
-check 'chrome-devtools in the opt-in file equals the pre-change definition' \
-    jq_true "$OPTIN" --argjson want "$CD_DEF" '.mcpServers["chrome-devtools"] == $want'
+check 'claude/browser-mcp.json holds exactly chrome-devtools, chrome-devtools-headless and playwright' \
+    jq_true "$OPTIN" '.mcpServers | keys == ["chrome-devtools", "chrome-devtools-headless", "playwright"]'
+check 'chrome-devtools in the opt-in file is the pinned server behind the watch guard on :9222' \
+    jq_true "$OPTIN" --argjson want "$CD_GUARDED" '.mcpServers["chrome-devtools"] == $want'
+check 'chrome-devtools-headless in the opt-in file is the pinned server on :9223 without a guard' \
+    jq_true "$OPTIN" --argjson want "$CD_HEADLESS" '.mcpServers["chrome-devtools-headless"] == $want'
 check 'base playwright selects the non-recording launcher mode with DISPLAY empty' \
     jq_true "$OPTIN" --argjson want "$PW_DEF" '.mcpServers.playwright == $want'
 no_latest() {
@@ -165,14 +172,14 @@ check 'install.conf.yaml links the opt-in file and retires chrome-devtools from 
 # --- 10. per-harness defaults ------------------------------------------------------
 
 harness_defaults() {
-    "$PY" -I - "$ROOT" "$CD_ARGS" "$CD_CMD" <<'PY'
+    "$PY" -I - "$ROOT" "$CD_ARGS" "$CD_CMD" "$CD_HEADLESS_CMD" <<'PY'
 import json, re, sys
 try:
     import tomllib
 except ImportError:
     import tomli as tomllib
 
-root, want_args, want_cmd = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
+root, want_args, want_cmd, want_headless = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3]), json.loads(sys.argv[4])
 
 def strip_jsonc(s):
     out, i, n, in_str = [], 0, len(s), False
@@ -202,6 +209,9 @@ oc = json.loads(strip_jsonc(open(root + "/opencode/opencode.jsonc", encoding="ut
 srv = oc["mcp"]["servers"]["chrome-devtools"]
 assert srv.get("disabled") is True and "enabled" not in srv, "opencode chrome-devtools must carry disabled: true and no enabled key: %r" % srv
 assert srv["command"] == want_cmd, srv
+headless = oc["mcp"]["servers"]["chrome-devtools-headless"]
+assert headless.get("disabled") is True and "enabled" not in headless, "opencode chrome-devtools-headless must carry disabled: true and no enabled key: %r" % headless
+assert headless["command"] == want_headless, headless
 
 grok = tomllib.load(open(root + "/grok/config.toml", "rb"))
 assert "chrome-devtools" not in grok.get("mcp_servers", {}), "grok still declares chrome-devtools"
