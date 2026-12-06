@@ -56,6 +56,9 @@ elif command == 'defaults' and args[:4] == ['write', 'com.apple.dock', 'persiste
 elif command == 'killall' and args == ['Dock']:
     if fail == 'killall':
         sys.exit('fixture: killall failed')
+    if fail == 'revert':
+        # The Dock wrote its own in-memory tiles back when it stopped.
+        preferences.write_bytes((root / 'revert.plist').read_bytes())
 else:
     sys.exit(f'unexpected Dock fixture command: {command} {args}')
 '''
@@ -159,6 +162,12 @@ with tempfile.TemporaryDirectory(prefix='dock-restore-fixture-') as tmp:
     check(str(backups()[-1]) in done.stderr and ' apply' in done.stderr and 'restore' not in done.stderr.split('to go back:')[1],
           f'a failed restore must name its safety backup and `apply`: {done.stderr}')
     check(len(backups()) == before + 1, 'the safety backup was not made before the write')
+
+    # The Dock overwriting the written tiles when it restarts is caught, with the way back.
+    preferences.write_bytes(plistlib.dumps(baseline))
+    (directory / 'revert.plist').write_bytes(plistlib.dumps(baseline))
+    done, calls = invoke('apply', rc=1, DOCK_FAIL='revert')
+    check('after the Dock restart' in done.stderr and 'to go back:' in done.stderr, done.stderr)
 
     # A tile with the right path and another bundle id is not "already migrated".
     wrong = tile(beta, 'com.example.not-beta', 'Google Chrome Beta', 41)

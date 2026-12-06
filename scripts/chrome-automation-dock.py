@@ -26,6 +26,7 @@ import plistlib
 import shlex
 import subprocess
 import sys
+import time
 from urllib.parse import unquote, urlsplit
 
 DOMAIN = "com.apple.dock"
@@ -153,6 +154,13 @@ def write_tiles(tiles, backup, undo):
         raise Refused(f"the settings are written but `killall Dock` failed: {restarted.stderr.strip()} "
                       f"Run `killall Dock` yourself. The settings before this run are in {backup}; "
                       f"to go back: {undo}")
+    # The Dock fills in what it resolves itself (bookmark data, dates); identity and order stay.
+    time.sleep(1.5)
+    wanted = [(identifier(tile), tile_path(tile)) for tile in tiles]
+    after = [(identifier(tile), tile_path(tile)) for tile in export_settings()["persistent-apps"]]
+    if after != wanted:
+        raise Refused(f"after the Dock restart the tiles are {after}, not what was written ({wanted}). "
+                      f"The settings before this run are in {backup}; to go back: {undo}")
 
 
 def plan_or_apply(action):
