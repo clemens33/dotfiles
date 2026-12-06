@@ -8,6 +8,7 @@ python3 - "$ROOT/bin/chrome-automation" "$ROOT/scripts/chrome-automation-app.sh"
 import json
 import os
 from pathlib import Path
+import plistlib
 import signal
 import stat
 import subprocess
@@ -18,7 +19,6 @@ import time
 
 LAUNCHER = Path(sys.argv[1]).resolve()
 APP_INSTALLER = Path(sys.argv[2]).resolve()
-CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 HEADLESS_PID = 410001
 INTERACTIVE_PID = 410002
 OTHER_PID = 410003
@@ -70,7 +70,7 @@ elif name == 'open':
     if '--args' not in args or state['processes'].get(str(410002)):
         sys.exit('fixture open: invalid launch or profile still busy')
     chrome_args = args[args.index('--args') + 1:]
-    chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+    chrome = os.environ['FOCUS_CHROME']
     command = [chrome, *chrome_args]
     if '--headless=new' in chrome_args or '--no-startup-window' in chrome_args:
         pid = 410001 if '--headless=new' in chrome_args else 410004
@@ -91,6 +91,20 @@ elif name == 'open':
 elif name == 'codesign':
     if args[0] not in ('--sign', '--verify'):
         sys.exit('unexpected fixture codesign arguments')
+elif name == 'plutil':
+    import plistlib
+    path = Path(args[-1])
+    try:
+        data = plistlib.loads(path.read_bytes())
+        if args[0] == '-extract':
+            print(data[args[1]])
+        elif args[0] == '-replace':
+            data[args[1]] = args[3]
+            path.write_bytes(plistlib.dumps(data))
+        else:
+            sys.exit(2)
+    except (OSError, KeyError, ValueError):
+        sys.exit(1)
 elif name not in ('google-chrome', 'osascript'):
     sys.exit('unexpected fixture command: ' + name)
 '''
@@ -266,12 +280,23 @@ class Fixture:
         self.home = base / 'signed profile home'
         self.home.mkdir()
         self.profile_flag = f'--user-data-dir={self.home / ".chrome-automation"}'
+        # The browser the launcher opens: a throwaway bundle named like Chrome Beta's.
+        app = base / 'Google Chrome Beta.app'
+        self.app = app
+        self.chrome = str(app / 'Contents/MacOS/Google Chrome Beta')
+        Path(self.chrome).parent.mkdir(parents=True)
+        Path(self.chrome).touch()
+        (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+            'CFBundleIdentifier': 'com.google.Chrome.beta', 'CFBundleExecutable': 'Google Chrome Beta',
+            'CFBundleIconFile': 'app.icns'}))
+        (app / 'Contents/Resources').mkdir()
+        (app / 'Contents/Resources/app.icns').write_bytes(b'fixture icon\n')
         self.log = base / 'calls.jsonl'
         self.state_path = base / 'state.json'
         self.dock_log = self.home / '.local/state/chrome-automation/dock.log'
         self.stub_bin = base / 'bin'
         self.stub_bin.mkdir()
-        commands = ('uname', 'ps', 'lsof', 'curl', 'open', 'google-chrome', 'codesign', 'osascript')
+        commands = ('uname', 'ps', 'lsof', 'curl', 'open', 'google-chrome', 'codesign', 'osascript', 'plutil')
         for name in commands:
             stub = self.stub_bin / name
             stub.write_text(f'#!{sys.executable}\n' + textwrap.dedent(STUB))
@@ -286,11 +311,13 @@ class Fixture:
             PYTHONPATH=str(base),
             PYTHONDONTWRITEBYTECODE='1',
             FOCUS_FIXTURE=str(base),
+            FOCUS_CHROME=self.chrome,
+            CHROME_AUTOMATION_APP=str(app),
             CHROME_AUTOMATION_TIMEOUT='0.5',
         )
 
     def command(self, *flags):
-        return [CHROME, *flags]
+        return [self.chrome, *flags]
 
     @property
     def automation(self):
@@ -340,7 +367,7 @@ def automation_flags(event, fixture):
     check(event[0] == 'open', f'expected a launch: {event}')
     delimiter = event.index('--args')
     flags = event[delimiter + 1:]
-    check('Google Chrome' in event[1:delimiter], 'launch did not select signed Google Chrome')
+    check(str(fixture.app) in event[1:delimiter], 'launch did not select the Chrome Beta bundle by path')
     options = ''.join(arg.removeprefix('-') for arg in event[1:delimiter] if arg.startswith('-'))
     check('g' in options and 'n' in options, 'launch omitted background or separate-instance open option')
     check('--remote-debugging-port=9222' in flags, 'automation must serve its existing debug port')
@@ -374,7 +401,7 @@ def assert_interactive(event, fixture):
     check(event[0] == 'open', f'expected a sign-in launch: {event}')
     delimiter = event.index('--args')
     flags = event[delimiter + 1:]
-    check('Google Chrome' in event[1:delimiter], 'sign-in did not select signed Google Chrome')
+    check(str(fixture.app) in event[1:delimiter], 'sign-in did not select the Chrome Beta bundle by path')
     check('-W' in event[1:delimiter], 'sign-in must wait for the user to quit Chrome')
     check([arg for arg in flags if arg.startswith('--user-data-dir')] == [fixture.profile_flag],
           'sign-in must use the same profile as seat automation')
@@ -383,12 +410,13 @@ def assert_interactive(event, fixture):
 
 
 def test_start(fixture):
+    # The signed-in browser starts visible by default; headless is the explicit, rarer choice.
     fixture.reset()
-    fixture.run()
+    fixture.run(CHROME_AUTOMATION_MODE='headless')
     (launch,) = fixture.mutations()
     assert_headless(launch, fixture)
     check(fixture.events('lsof') and fixture.events('curl'), 'start reported success without checking readiness')
-    fixture.run('start')
+    fixture.run('start', CHROME_AUTOMATION_MODE='headless')
     check(fixture.mutations() == [launch], 'a second start changed the running browser')
     fixture.run('headless')
     check(fixture.mutations() == [launch], 'explicit headless changed an already ready headless browser')
@@ -404,7 +432,7 @@ def test_start(fixture):
 
     for failed_readiness in ({'listener_after_start': OTHER_PID}, {'ready_after_start': False}):
         fixture.reset(**failed_readiness)
-        fixture.run('start', exit_code=1)
+        fixture.run('start', exit_code=1, CHROME_AUTOMATION_MODE='headless')
         (launch,) = fixture.events('open')
         assert_headless(launch, fixture)
         check(all(event == ['kill', HEADLESS_PID, signal.SIGTERM] for event in fixture.events('kill')),
@@ -436,8 +464,16 @@ def test_visible(fixture):
     fixture.reset()
     fixture.run('start', CHROME_AUTOMATION_MODE='')
     (launch,) = fixture.mutations()
-    assert_headless(launch, fixture)
-    check(not fixture.events('ws-connect', 'target'), 'an empty default must launch headless')
+    assert_visible(launch, fixture)
+
+    # With nothing set, the default is visible, and an agent may not start it.
+    fixture.reset()
+    fixture.run('start')
+    (launch,) = fixture.mutations()
+    assert_visible(launch, fixture)
+    fixture.reset()
+    fixture.run('start', exit_code=1, AE_SESSION='agent')
+    check(not fixture.mutations(), 'an agent started the signed-in visible browser through the default')
 
     for variable in ('AE_SESSION', 'CLAUDECODE'):
         fixture.reset(processes={HEADLESS_PID: fixture.automation}, listener=HEADLESS_PID, ready=True)

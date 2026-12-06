@@ -26,6 +26,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import socket
 import subprocess
 import sys
@@ -33,7 +34,7 @@ import tempfile
 import time
 
 LAUNCHER = sys.argv[1]
-CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+CHROME = None  # the executable of the throwaway Chrome Beta bundle, set once the scratch directory exists
 # Above the largest possible PID, so not even a failed kill recorder could hit a process.
 PID = 4200001
 
@@ -146,13 +147,20 @@ failures, markers = [], []
 with tempfile.TemporaryDirectory(prefix='chrome-guards-') as scratch:
     base = Path(scratch)
     (base / 'bin').mkdir()
+    app = base / 'Google Chrome Beta.app'
+    CHROME = str(app / 'Contents/MacOS/Google Chrome Beta')
+    Path(CHROME).parent.mkdir(parents=True)
+    Path(CHROME).touch()
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleIdentifier': 'com.google.Chrome.beta', 'CFBundleExecutable': 'Google Chrome Beta'}))
     for name in ('uname', 'ps', 'lsof', 'curl', 'open'):
         (base / 'bin' / name).write_text(STUB)
         (base / 'bin' / name).chmod(0o700)
     (base / 'sitecustomize.py').write_text(SITE)
     env = {k: v for k, v in os.environ.items() if k not in ('AE_SESSION', 'CLAUDECODE')}
     env.update(HOME=scratch, PATH=f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}", PYTHONPATH=scratch,
-               PYTHONDONTWRITEBYTECODE='1', GUARD_FIXTURE=scratch, CHROME_AUTOMATION_TIMEOUT='0.2')
+               PYTHONDONTWRITEBYTECODE='1', GUARD_FIXTURE=scratch, CHROME_AUTOMATION_TIMEOUT='0.2',
+               CHROME_AUTOMATION_APP=str(app))
     profile = f'--user-data-dir={scratch}/.chrome-automation'
     headless = ['--headless=new', '--remote-debugging-port=9222']
     good = [CHROME, profile, *headless, '--restore-last-session', '--window-size=1440,900']
