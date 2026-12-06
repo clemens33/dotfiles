@@ -413,14 +413,15 @@ port:
 | Browser | App | Data | Port | MCP server | Started by |
 |---|---|---|---|---|---|
 | Your normal Chrome | Google Chrome | the default | none, never | none | you |
-| Signed-in watch browser | Google Chrome Beta | `~/.chrome-automation` | 9222 | `chrome-devtools`, behind `ae-browser-watch-guard` | you: the Dock app "Chrome Automation" or `chrome-debug` |
+| Signed-in watch browser | Google Chrome Beta | `~/.chrome-automation` | 9222 | `chrome-devtools`, behind `ae-browser-watch-guard` | you: the Dock tile of Google Chrome Beta, or `chrome-debug`; optionally the keep-alive agent |
 | Headless browser | Google Chrome Dev | `~/.chrome-automation-headless` | 9223 | `chrome-devtools-headless` | any seat: `chrome-headless` |
 
 Seat guidance: **work headless by default** (`chrome-devtools-headless`; run
 `chrome-headless` first, it starts Dev only when none runs). Work that you
 want to watch, or that needs your login, goes to the watch browser on 9222. A
-seat never starts that browser. If it does not run, the seat asks you to click
-the Dock entry "Chrome Automation". The headless profile holds no sign-in: do not
+seat never starts that browser. If it does not run, the seat asks you to run
+`chrome-debug` (the Dock tile of Chrome Beta only works while the browser runs: see
+"Dock tile and keep-alive"). The headless profile holds no sign-in: do not
 sign in there. It runs on a mock keychain (`--use-mock-keychain`), so Dev never
 asks for the keychain item "Chrome Safe Storage".
 
@@ -454,14 +455,16 @@ signals only its own instance, and both can run at once.
 | `chrome-debug` (or `chrome-debug start`) | For you only (the default mode is visible). Makes sure the watch browser runs. If none runs, starts the default mode: visible, or what `CHROME_AUTOMATION_MODE` names (`headless` or `visible`). A running instance keeps its mode. |
 | `chrome-debug headless` | Rare: runs the signed-in profile headless on 9222. Switches to it; nothing to do when it already runs headless. |
 | `chrome-debug visible` | For you only. Starts a watchable instance that has not been the front app, or restarts the running one into it, and opens its first window in the background. |
-| `chrome-debug dock` | For you only. What the Dock app "Chrome Automation" runs: it brings up the visible mode and never restarts a running visible instance (see below). |
+| `chrome-debug dock` | For you only. What the older launcher app "Chrome Automation" runs: it brings up the visible mode and never restarts a running visible instance. |
+| `chrome-debug ensure` | For you and the keep-alive agent. One pass of the keep-alive: starts the visible mode in the background when nothing runs. Never signals, never activates, never replaces a running instance, never starts beside a Chrome Beta on its default profile (see "Dock tile and keep-alive"). Does nothing while paused. |
+| `chrome-debug watch` | For you and the keep-alive agent. Runs `ensure` every `CHROME_AUTOMATION_WATCH_INTERVAL` seconds (default 2) until TERM or INT. |
 | `chrome-debug signin` | For you only. Stops the instance and opens a window on the same profile without a debugging port, so no seat can attach. Quit it with Cmd+Q: the mode that ran before starts again. |
-| `chrome-debug stop` | Stops the watch browser with SIGTERM. |
-| `chrome-debug status` | Names the mode and the process, and changes nothing. |
+| `chrome-debug stop` | Stops the watch browser with SIGTERM and pauses the keep-alive until you start the browser again (`chrome-debug`, `visible`, `headless`, `dock` or `signin` clear the pause). |
+| `chrome-debug status` | Names the mode and the process, and the pause. Changes nothing. |
 | `chrome-headless` (or `start`) | Starts the headless Dev on 9223 when none runs (any seat may). |
 | `chrome-headless stop` / `status` | Stops it with SIGTERM / names the process and changes nothing. |
 
-`visible`, `dock` and `signin` are refused when `AE_SESSION` or `CLAUDECODE` is
+`visible`, `dock`, `signin`, `ensure` and `watch` are refused when `AE_SESSION` or `CLAUDECODE` is
 set, and so is a bare start that would launch visible (the default): a guard
 against accidental use, not an authorization boundary. Switching, stop and signin
 signal only an instance that both `ps` and the kernel's process record identify as
@@ -483,30 +486,60 @@ that raise themselves (`window.open`, `target=_blank`, alerts) or other tools: s
 "Visible mode" below. Codex (`codex/config.toml`) and the recording route
 (`browser-mcp-rec.json`, `ae-browser-rec`) still reach 9222 without it.
 
-#### Dock app "Chrome Automation"
+#### Dock tile and keep-alive
 
-A click on the Dock entry asks to watch, so it opens the visible mode, never
-headless. `CHROME_AUTOMATION_MODE` has no effect on it. The app wears the Chrome Beta
-icon (copied from the installed Beta at generation time into the app's own bundle,
-never into Google's) and carries a `CHROME_AUTOMATION_APP` named at generation, so a
-Dock click opens the same browser the icon shows.
+The Dock tile is Google Chrome Beta itself, pinned where the launcher tile "Chrome Automation"
+sat. The watch browser runs as `com.google.Chrome.beta`, so the running dot appears under that
+tile, a click activates the running instance, and Beta has no second tile. The launcher tile never
+could do this: its bundle is another app, and Beta always gets its own tile. Two commands set it
+up, by hand, once (`./install` runs neither). `apply` replaces an existing launcher tile "Chrome Automation".
+Without one, drag Google Chrome Beta from `~/Applications` into the Dock once yourself: `apply` refuses
+when the Dock holds neither the launcher tile nor a Chrome Beta tile.
 
-| State at the click | What happens |
+```
+scripts/chrome-automation-watch.sh enable       # keep-alive LaunchAgent: login and now
+scripts/chrome-automation-dock.py plan          # shows the change, writes nothing
+scripts/chrome-automation-dock.py apply         # backup, replaces the tile, restarts the Dock once
+```
+
+`apply` writes a full `defaults export com.apple.dock` to
+`~/.local/state/chrome-automation/dock-backup-*.plist`, replaces only the one tile (same position,
+every other entry untouched) and prints the exact command to go back:
+`scripts/chrome-automation-dock.py restore [BACKUP]` swaps the launcher tile back in place of the Beta
+tile and keeps Dock changes made after the backup; if a restore fails, the command to pin Chrome Beta
+again is `apply`. `apply` also refuses a Chrome Beta tile with the wrong path or bundle id: such a
+tile keeps the running dot detached, so remove it by hand first. `CHROME_AUTOMATION_APP`, when set at the
+time, goes into the agent too, so both pick the same app. `scripts/chrome-automation-watch.sh disable`
+unloads the agent and deletes its plist, so it stays off at the next login.
+
+The agent runs `chrome-debug watch`. A started Chrome Beta that has no debugging port cannot be
+attached to, and Chrome 136 and later ignore `--remote-debugging-port` on the default data
+directory ([Chrome blog](https://developer.chrome.com/blog/remote-debugging-port)). A policy or a
+symlinked data directory cannot add the port to a plain launch of the app. So the agent keeps the
+watch browser running, and Cmd+Q on it brings it back within a few seconds, without activation.
+`chrome-debug stop` is the way to keep it down.
+
+| State at the click on the Beta tile | What happens |
 |---|---|
-| Nothing runs | Starts the visible mode. |
-| Our headless instance runs (`chrome-debug headless`) | Stops it and starts the visible mode. Its open tabs are lost, and a seat in the middle of a task loses its pages. |
-| Our visible instance runs and has a page | Nothing is restarted or activated, and all tabs stay. Its window can lie behind your other windows; you find it yourself. A click into it makes it the front app (see below for what seats can do after that). |
-| Our visible instance runs without a page | Opens a window with an empty tab through the debugging port. If that fails, the instance stays. |
-| Our visible instance runs but does not answer on the port | Refused. Nothing is restarted; `chrome-debug visible` in a terminal restarts it. |
-| More than one instance of ours runs | Refused. Nothing is signalled; `chrome-debug stop` in a terminal stops them. |
-| Another Chrome holds port 9222 or the profile | Refused. Nothing is signalled. |
+| The watch browser runs, with a window | The app comes to the front (a click activates the app; Chrome shows its windows). The dot stays under the tile. |
+| It runs, its windows are minimized or all closed | Chrome handles the reopen of the app: it restores or opens a window (expected from Chrome's behavior; not yet measured on this Mac, see "Not measured"). |
+| Quit a second ago (Cmd+Q), the agent has not restarted it yet | Launch Services starts a plain Chrome Beta on its default profile, without the port. The agent names it in a notification and waits: it never starts beside it and never signals it. You quit that Chrome Beta (Cmd+Q) and the watch browser starts in the background. |
+| After `chrome-debug stop` (paused) | The same plain Chrome Beta. Quit it (Cmd+Q), then run `chrome-debug`. |
+| The agent is not enabled | The same plain Chrome Beta, with no keep-alive. Quit it (Cmd+Q), then run `chrome-debug` or enable the agent. |
+| `chrome-debug headless` runs on 9222 | The click reaches a process without a window: nothing appears. `chrome-debug visible` switches to the visible mode. |
+| Another Chrome holds the profile or port 9222 | `ensure` refuses and names the process, also while our instance runs. Nothing is signalled or restarted. |
 
-The click acts on one look at the processes: it never signals a visible
-instance, and it replaces a headless one only while that process is unchanged.
+Every signed-in start or mode change (`chrome-debug`, `visible`, `headless`, `dock`, `signin`, `ensure`)
+refuses while such a plain Chrome Beta runs, before it stops or opens anything, and names the
+process. Only you quit it: a start beside it would give you two Chrome Beta processes on one Dock
+tile. `chrome-debug stop` still works. The race between the check and the start closes in the launcher: `ensure` opens Beta with Launch
+Services' normal single-instance rule (no `-n`). A Chrome Beta that starts at the same moment is
+reused by Launch Services, no start marker appears, and `ensure` ends with a refusal. The other modes
+keep `open -n`. A `signin` window holds the lock, so the agent does nothing until you quit it.
+The agent logs to `~/.local/state/chrome-automation/watch.log`.
 
-A Dock click has no terminal. Every outcome goes to
-`~/.local/state/chrome-automation/dock.log` and to a macOS notification. If macOS
-shows no notification, read the log.
+The older launcher app (`scripts/chrome-automation-app.sh`, `chrome-debug dock`) still works as an
+optional entry. It is no longer pinned.
 
 #### Visible mode: what can still raise or focus
 
@@ -552,9 +585,12 @@ Automation" entry, activates it the same way), `new_page` without `background`,
 `new_page background=true`, a screenshot and evaluate stayed quiet. To get the
 quiet state back, run `chrome-debug visible` again, or `chrome-debug headless`.
 
-Not measured: the click on the Dock entry itself and its notification (the
-generated launcher ran once, from a test copy of the app with another port and
-one more Chrome switch), other calls after activation, alerts and `window.open`
+Measured on this Mac (2026-12-06, no window involved): the keep-alive agent loaded by launchd
+(`scripts/chrome-automation-watch.sh enable`, Python 3.9 from the Command Line Tools, minimal PATH) runs
+`watch` for minutes at about 0.6 % of one core and 25-35 MB, with no growing file count, and reports that
+the instance already runs; `disable` unloads it and deletes its plist. Not measured: a click on the Beta
+tile (front window, running dot, minimized and closed windows), the quiet restart after a quit and the
+cold click, because they put Chrome windows on your screen and need a slot you name; other calls after activation, alerts and `window.open`
 after activation, 1.14.0 after activation, your real profile and its startup
 settings, Spaces, full-screen apps and several displays.
 
@@ -568,8 +604,9 @@ One-time change on a Mac that ran the earlier launchers (do it in this order):
 2. `brew install --cask --appdir=$HOME/Applications google-chrome@beta google-chrome@dev`
    (or `brew bundle --file macos/Brewfile`), then `./install` (links `chrome-headless` and
    `ae-browser-watch-guard`).
-3. `scripts/chrome-automation-app.sh` regenerates the Dock app with the Beta icon.
-4. Click the Dock entry "Chrome Automation".
+3. `scripts/chrome-automation-watch.sh enable`, then `scripts/chrome-automation-dock.py apply`
+   (see "Dock tile and keep-alive"). Without them, `chrome-debug` starts the watch browser.
+4. Click the Dock tile of Google Chrome Beta.
 
 Keychain: the signed-in profile's cookies are encrypted with the keychain item
 "Chrome Safe Storage". Beta uses the same item, because the item name depends on the
