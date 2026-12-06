@@ -609,8 +609,9 @@ OpenCode and Codex definitions by `tests/test-browser-mcp.sh`.
 
 `chrome-devtools-headless` is the same pinned server on port 9223 without a guard
 (nothing to raise): in `claude/browser-mcp.json` and `opencode/opencode.jsonc`
-(`disabled: true`). Codex gets it with its `chrome-devtools` decision: not in
-`codex/config.toml` yet. For the other harnesses use the rows above with `:9223` and
+(`disabled: true`). Codex gets only the 9222 browser for now (its unguarded
+`chrome-devtools`, off by default): `codex/config.toml` has no `chrome-devtools-headless`
+and no guard. For the other harnesses use the rows above with `:9223` and
 without the guard.
 
 #### Recording (opt-in)
