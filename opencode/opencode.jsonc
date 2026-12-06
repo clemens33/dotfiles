@@ -272,7 +272,7 @@
         "command": ["ae-browser-watch-guard", "npx", "-y", "chrome-devtools-mcp@1.8.0", "--browser-url=http://127.0.0.1:9222", "--no-usage-statistics", "--no-performance-crux"],
         "disabled": true,
       },
-      // The headless browser (Chrome Canary, :9223, started with `chrome-headless`): no window to raise, no guard.
+      // The headless browser (Chrome Dev, :9223, started with `chrome-headless`): no window to raise, no guard.
       "chrome-devtools-headless": {
         "type": "local",
         "command": ["npx", "-y", "chrome-devtools-mcp@1.8.0", "--browser-url=http://127.0.0.1:9223", "--no-usage-statistics", "--no-performance-crux"],

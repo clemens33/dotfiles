@@ -22,7 +22,7 @@ generator = root / 'scripts/chrome-automation-app.sh'
 stable = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 system_beta = '/Applications/Google Chrome Beta.app'
 pid = 4200001
-canary_pid = 4200002
+dev_pid = 4200002
 
 stub = rf'''#!{sys.executable}
 import json, os, plistlib, sys
@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory(prefix='chrome-identity-') as scratch:
     for name in ('AE_SESSION', 'CLAUDECODE', 'CHROME_AUTOMATION_MODE', 'PYTHONNOUSERSITE'):
         env.pop(name, None)
     app = home / 'Applications' / 'Renamed Google Chrome Beta.app'
-    canary = home / 'Applications/Google Chrome Canary.app'
+    dev = home / 'Applications/Google Chrome Dev.app'
     env.update(HOME=str(home), PATH=f"{commands}{os.pathsep}{os.environ['PATH']}",
                PYTHONPATH=str(home), PYTHONDONTWRITEBYTECODE='1',
                CHROME_AUTOMATION_APP=str(app), CHROME_AUTOMATION_TIMEOUT='0.5')
@@ -148,20 +148,20 @@ with tempfile.TemporaryDirectory(prefix='chrome-identity-') as scratch:
         'CFBundleIconFile': 'BetaBadge',
     }))
     source_icon.write_bytes(b'First channel icon fixture\n')
-    canary_executable = canary / 'Contents/MacOS/Google Chrome Canary'
-    canary_executable.parent.mkdir(parents=True)
-    canary_executable.touch(mode=0o755)
-    (canary / 'Contents/Info.plist').write_bytes(plistlib.dumps({
-        'CFBundleIdentifier': 'com.google.Chrome.canary',
-        'CFBundleExecutable': canary_executable.name,
+    dev_executable = dev / 'Contents/MacOS/Google Chrome Dev'
+    dev_executable.parent.mkdir(parents=True)
+    dev_executable.touch(mode=0o755)
+    (dev / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleIdentifier': 'com.google.Chrome.dev',
+        'CFBundleExecutable': dev_executable.name,
     }))
 
     profile = f'--user-data-dir={home}/.chrome-automation'
     port = '--remote-debugging-port=9222'
     flags = [profile, port, '--no-startup-window']
-    canary_profile = f'--user-data-dir={home}/.chrome-automation-headless'
-    canary_port = '--remote-debugging-port=9223'
-    canary_flags = [canary_profile, canary_port, '--headless=new', '--use-mock-keychain']
+    dev_profile = f'--user-data-dir={home}/.chrome-automation-headless'
+    dev_port = '--remote-debugging-port=9223'
+    dev_flags = [dev_profile, dev_port, '--headless=new', '--use-mock-keychain']
 
     def fixture(ps='', records=None, listeners=None):
         (home / 'processes').write_text(ps)
@@ -274,30 +274,30 @@ with tempfile.TemporaryDirectory(prefix='chrome-identity-') as scratch:
         commands.joinpath('chrome-headless').symlink_to(headless)
         agent = dict(env, AE_SESSION='offline-fixture')
         agent.pop('CHROME_HEADLESS_APP', None)
-        fake_canary = home / 'Renamed Canary.app'
-        shutil.copytree(canary, fake_canary)
+        fake_dev = home / 'Renamed Dev.app'
+        shutil.copytree(dev, fake_dev)
         fixture()
         result, calls = invoke(launcher, 'start', environment=agent)
         check(result.returncode == 1 and not calls, 'agent started visible, signed-in Chrome')
-        for selected, launch_env in ((canary, agent), (fake_canary, dict(agent, CHROME_HEADLESS_APP=str(fake_canary)))):
+        for selected, launch_env in ((dev, agent), (fake_dev, dict(agent, CHROME_HEADLESS_APP=str(fake_dev)))):
             _, calls = invoke('chrome-headless', 'start', environment=launch_env)
-            check(opening_call(calls, selected, 'ng', canary_flags),
-                  f'headless start: expected Canary and its own profile, port and keychain flags: {calls}')
+            check(opening_call(calls, selected, 'ng', dev_flags),
+                  f'headless start: expected Dev and its own profile, port and keychain flags: {calls}')
         for mode in ('visible', 'dock', 'signin'):
             result, calls = invoke('chrome-headless', mode, environment=agent)
             check(result.returncode != 0 and not calls, f'headless accepted unsupported mode {mode}')
 
-        canary_argv = [str(canary_executable), *canary_flags]
-        canary_line = ' '.join((str(canary_pid), *canary_argv))
-        both = f'{shown}\n{canary_line}'
-        records = {pid: (str(executable), argv), canary_pid: (str(canary_executable), canary_argv)}
-        listeners = {'9222': str(pid), '9223': str(canary_pid)}
-        beta_command, canary_command = launcher, 'chrome-headless'
+        dev_argv = [str(dev_executable), *dev_flags]
+        dev_line = ' '.join((str(dev_pid), *dev_argv))
+        both = f'{shown}\n{dev_line}'
+        records = {pid: (str(executable), argv), dev_pid: (str(dev_executable), dev_argv)}
+        listeners = {'9222': str(pid), '9223': str(dev_pid)}
+        beta_command, dev_command = launcher, 'chrome-headless'
         beta_status = f'visible (pid {pid}), port 9222 ready'
-        canary_status = f'headless (pid {canary_pid}), port 9223 ready'
+        dev_status = f'headless (pid {dev_pid}), port 9223 ready'
         for command, other, own_pid, expected, other_status in (
-            (beta_command, canary_command, pid, beta_status, canary_status),
-            (canary_command, beta_command, canary_pid, canary_status, beta_status),
+            (beta_command, dev_command, pid, beta_status, dev_status),
+            (dev_command, beta_command, dev_pid, dev_status, beta_status),
         ):
             fixture(both, records, listeners)
             result, calls = invoke(command, 'status', environment=agent)
@@ -310,11 +310,21 @@ with tempfile.TemporaryDirectory(prefix='chrome-identity-') as scratch:
             check(result.returncode == 0 and result.stdout.strip() == other_status and not calls,
                   f'{other}: the other stop changed this role: {result.stdout} {result.stderr}')
 
+        former_executable = '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary'
+        former_argv = [former_executable, *dev_flags]
+        former_line = ' '.join((str(dev_pid), *former_argv))
+        fixture(former_line, {dev_pid: (former_executable, former_argv)})
+        for mode in ('start', 'stop'):
+            result, calls = invoke(dev_command, mode, environment=agent)
+            check(result.returncode == 1 and str(dev_pid) in result.stderr and not calls,
+                  f'headless {mode}: expected refusal of a former Canary holder without opening or signalling: '
+                  f'{calls}, {result.stderr}')
+
         lock_dir = home / '.local/state/chrome-automation'
         fixture()
         for lock, locked, independent, selected, required in (
-            ('lock', beta_command, canary_command, canary, canary_flags),
-            ('lock-headless', canary_command, beta_command, app, flags),
+            ('lock', beta_command, dev_command, dev, dev_flags),
+            ('lock-headless', dev_command, beta_command, app, flags),
         ):
             with (lock_dir / lock).open('a+') as handle:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

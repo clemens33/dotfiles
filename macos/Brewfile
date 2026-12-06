@@ -140,7 +140,7 @@ cask "google-chrome@beta", args: { appdir: "~/Applications" } # the signed-in WA
                           # `chrome-debug`, Dock app "Chrome Automation", own data dir). Its own
                           # bundle id (com.google.Chrome.beta) keeps a click on the normal Chrome
                           # Dock icon from activating it. ~/Applications: /Applications needs sudo.
-cask "google-chrome@canary", args: { appdir: "~/Applications" } # the headless automation browser
+cask "google-chrome@dev", args: { appdir: "~/Applications" } # the headless automation browser
                           # (:9223, `chrome-headless`, no sign-in). Same reason for ~/Applications.
 # cask "logitech-g-hub"  # REMOVED 2026-08-19. Installed only to write a fixed
                           # lighting profile into the G515's ONBOARD MEMORY; once

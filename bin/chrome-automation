@@ -10,7 +10,7 @@ Two roles, two real browsers, each with its own bundle, profile, port and lock:
   visible instance and never restarts a running one. Signing in is a separate
   session that only the owner starts: a window on the same profile with NO debugging
   port, so no seat can attach to it.
-- headless (`chrome-headless`, the same file under that name): Chrome Canary on port
+- headless (`chrome-headless`, the same file under that name): Chrome Dev on port
   9223 with ~/.chrome-automation-headless. Without a window, no tool call, page
   popup, dialog or CDP script can raise one or take the owner's focus. Any seat may
   start it. It holds no sign-in, so it runs on a mock keychain.
@@ -52,7 +52,7 @@ SIGNED_IN = Role(command="chrome-debug", label="automation Chrome", app_env="CHR
 # --use-mock-keychain: the profile holds no secrets, so the browser never asks for the
 # "Chrome Safe Storage" keychain item (Puppeteer passes it by default on macOS too).
 HEADLESS = Role(command="chrome-headless", label="headless automation Chrome", app_env="CHROME_HEADLESS_APP",
-                app_name="Google Chrome Canary.app", cask="google-chrome@canary", port=9223,
+                app_name="Google Chrome Dev.app", cask="google-chrome@dev", port=9223,
                 profile_name=".chrome-automation-headless", modes=("headless",), default_mode="headless",
                 headless_flags=("--use-mock-keychain",), lock="lock-headless",
                 words=("start", "stop", "status"))

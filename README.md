@@ -414,22 +414,32 @@ port:
 |---|---|---|---|---|---|
 | Your normal Chrome | Google Chrome | the default | none, never | none | you |
 | Signed-in watch browser | Google Chrome Beta | `~/.chrome-automation` | 9222 | `chrome-devtools`, behind `ae-browser-watch-guard` | you: the Dock app "Chrome Automation" or `chrome-debug` |
-| Headless browser | Google Chrome Canary | `~/.chrome-automation-headless` | 9223 | `chrome-devtools-headless` | any seat: `chrome-headless` |
+| Headless browser | Google Chrome Dev | `~/.chrome-automation-headless` | 9223 | `chrome-devtools-headless` | any seat: `chrome-headless` |
 
 Seat guidance: **work headless by default** (`chrome-devtools-headless`; run
-`chrome-headless` first, it starts Canary only when none runs). Work that you
+`chrome-headless` first, it starts Dev only when none runs). Work that you
 want to watch, or that needs your login, goes to the watch browser on 9222. A
 seat never starts that browser. If it does not run, the seat asks you to click
 the Dock entry "Chrome Automation". The headless profile holds no sign-in: do not
-sign in there. It runs on a mock keychain (`--use-mock-keychain`), so Canary never
+sign in there. It runs on a mock keychain (`--use-mock-keychain`), so Dev never
 asks for the keychain item "Chrome Safe Storage".
 
 Both apps are Homebrew casks installed into `~/Applications` (`macos/Brewfile`;
 `/Applications` needs sudo): `brew install --cask --appdir=$HOME/Applications
-google-chrome@beta google-chrome@canary`. The launcher looks in `/Applications`
+google-chrome@beta google-chrome@dev`. The launcher looks in `/Applications`
 first, then `~/Applications`; `CHROME_AUTOMATION_APP` and `CHROME_HEADLESS_APP` name
 another bundle. Chrome Beta's icon is the Chrome logo with a blue BETA ribbon, so
-the Dock tile differs from your normal Chrome at a glance; Canary's is yellow.
+the Dock tile differs from your normal Chrome at a glance. The headless browser has no Dock
+entry. Dev is Google's weekly channel and updates itself (the cask is `auto_updates`);
+`brew upgrade --cask --greedy google-chrome@dev` adds it to Homebrew's upgrade check and
+upgrades only when a newer version exists. It replaced Canary on 2026-12-06 because Canary
+is a daily build; a Canary install may stay or go.
+An older Chrome may reject or misread a profile that a newer Chrome wrote. On 2026-12-06 one
+Canary run took `~/.chrome-automation-headless` to 161.0.8204.0, newer than the installed Dev
+161.0.8198.0. Dev has not opened that profile (the live check used a throwaway profile). The
+profile holds no sign-in: if `chrome-headless` does not start for that reason, move it aside
+under an unused name (`mv ~/.chrome-automation-headless ~/.chrome-automation-headless.canary-$(date +%Y%m%d-%H%M%S)`)
+or wait for the next Dev update.
 
 `bin/chrome-automation` is the only launcher. The fish function `chrome-debug`
 calls it for the watch browser. `chrome-headless` is the same file under its
@@ -448,7 +458,7 @@ signals only its own instance, and both can run at once.
 | `chrome-debug signin` | For you only. Stops the instance and opens a window on the same profile without a debugging port, so no seat can attach. Quit it with Cmd+Q: the mode that ran before starts again. |
 | `chrome-debug stop` | Stops the watch browser with SIGTERM. |
 | `chrome-debug status` | Names the mode and the process, and changes nothing. |
-| `chrome-headless` (or `start`) | Starts the headless Canary on 9223 when none runs (any seat may). |
+| `chrome-headless` (or `start`) | Starts the headless Dev on 9223 when none runs (any seat may). |
 | `chrome-headless stop` / `status` | Stops it with SIGTERM / names the process and changes nothing. |
 
 `visible`, `dock` and `signin` are refused when `AE_SESSION` or `CLAUDECODE` is
@@ -555,7 +565,7 @@ One-time change on a Mac that ran the earlier launchers (do it in this order):
 1. Stop the old automation Chrome with the OLD launcher: `chrome-debug stop`
    (after the merge this launcher treats an old Google Chrome instance on the profile
    as foreign and refuses it; quit it with Cmd+Q then).
-2. `brew install --cask --appdir=$HOME/Applications google-chrome@beta google-chrome@canary`
+2. `brew install --cask --appdir=$HOME/Applications google-chrome@beta google-chrome@dev`
    (or `brew bundle --file macos/Brewfile`), then `./install` (links `chrome-headless` and
    `ae-browser-watch-guard`).
 3. `scripts/chrome-automation-app.sh` regenerates the Dock app with the Beta icon.

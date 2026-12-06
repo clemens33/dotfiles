@@ -54,7 +54,7 @@
     ~/.local/bin/ae-browser-rec: bin/ae-browser-rec
     ~/.local/bin/ae-browser-rec-guard.mjs: bin/ae-browser-rec-guard.mjs
     # The only launcher of both automation Chromes: signed-in Chrome Beta on :9222 (fish
-    # `chrome-debug`) and headless Chrome Canary on :9223 (`chrome-headless`, the same file
+    # `chrome-debug`) and headless Chrome Dev on :9223 (`chrome-headless`, the same file
     # under its second name: bin/chrome-headless is a symlink to it).
     ~/.local/bin/chrome-automation: bin/chrome-automation
     ~/.local/bin/chrome-headless: bin/chrome-headless

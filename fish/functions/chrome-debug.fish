@@ -4,6 +4,6 @@ function chrome-debug --description "Signed-in automation Chrome Beta on :9222: 
     # Real signed Chrome so MIC Conditional Access works (unsigned Chromium fails).
     # Daily browsing stays in the normal Chrome, which never exposes a debug port.
     # bin/chrome-automation is the only launcher: start|headless|visible|dock|signin|stop|status.
-    # The headless Chrome Canary on :9223 is `chrome-headless`.
+    # The headless Chrome Dev on :9223 is `chrome-headless`.
     command chrome-automation $argv
 end
