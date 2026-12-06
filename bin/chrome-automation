@@ -6,10 +6,13 @@ Two roles, two real browsers, each with its own bundle, profile, port and lock:
 - signed-in (`chrome-automation`, fish `chrome-debug`): Chrome Beta on port 9222 with
   ~/.chrome-automation. On macOS it runs visible by default: the owner's watch
   browser, started without being activated; some calls still raise or focus it
-  (README "Browser MCP servers"). The Dock app runs `dock`, which asks for that
-  visible instance and never restarts a running one. Signing in is a separate
-  session that only the owner starts: a window on the same profile with NO debugging
-  port, so no seat can attach to it.
+  (README "Browser MCP servers"). The Dock tile is the Beta app itself: a click
+  activates the running instance. `watch` (the opt-in LaunchAgent) keeps that
+  instance running in the background; `ensure` is one pass of it, and `stop` pauses
+  it until the owner starts the browser again. `dock` is the older launcher entry: it
+  asks for the visible instance and never restarts a running one. Signing in is a
+  separate session that only the owner starts: a window on the same profile with NO
+  debugging port, so no seat can attach to it.
 - headless (`chrome-headless`, the same file under that name): Chrome Dev on port
   9223 with ~/.chrome-automation-headless. Without a window, no tool call, page
   popup, dialog or CDP script can raise one or take the owner's focus. Any seat may
@@ -48,7 +51,7 @@ SIGNED_IN = Role(command="chrome-debug", label="automation Chrome", app_env="CHR
                  app_name="Google Chrome Beta.app", cask="google-chrome@beta", port=9222,
                  profile_name=".chrome-automation", modes=RUN_MODES, default_mode="visible",
                  headless_flags=("--restore-last-session",), lock="lock",
-                 words=("start", *RUN_MODES, "dock", "signin", "stop", "status"))
+                 words=("start", *RUN_MODES, "dock", "signin", "stop", "status", "ensure", "watch"))
 # --use-mock-keychain: the profile holds no secrets, so the browser never asks for the
 # "Chrome Safe Storage" keychain item (Puppeteer passes it by default on macOS too).
 HEADLESS = Role(command="chrome-headless", label="headless automation Chrome", app_env="CHROME_HEADLESS_APP",
@@ -65,6 +68,23 @@ WS_LIMIT = 65536
 
 class Refused(Exception):
     """The requested change was not made, or did not finish; the message says why."""
+
+
+class Busy(Refused):
+    """Another operation of this role holds the lock."""
+
+
+def state_directory():
+    return Path(os.environ["HOME"], ".local/state/chrome-automation")
+
+
+def pause_file():
+    return state_directory() / "paused"
+
+
+def paused():
+    """`stop` leaves the watch browser down until the owner starts it again."""
+    return pause_file().exists()
 
 
 # A confirmed process of ours: its mode and the kernel's argument vector. Two records
@@ -163,6 +183,9 @@ def default_mode():
 def require_owner(mode):
     # A guard against accidental use by an agent, not an authorization boundary.
     if os.environ.get("AE_SESSION") or os.environ.get("CLAUDECODE"):
+        if mode in ("ensure", "watch"):
+            raise Refused(f"`{mode}` starts the owner's visible watch browser: only the owner's keep-alive "
+                          "agent (scripts/chrome-automation-watch.sh) or the owner runs it.")
         raise Refused(f"`{mode}` puts a window on the owner's screen: only the owner runs it, "
                       "from their own terminal (the Dock app runs `dock`).")
 
@@ -248,25 +271,43 @@ def kernel_instance(pid):
     return Instance(mode, tuple(arguments)) if mode else None
 
 
-def instances():
-    """Chrome main processes on the profile: ({pid: Instance} of ours, [pids of all others])."""
+def main_processes():
+    """(pid, program, flags) of every app main process: helpers (--type=) and non-app processes are left out."""
     # -ww: never cut the command line, which decides what may be signalled.
     listing = run("ps", "-axww", "-o", "pid=,command=")
     if listing.returncode:
         raise Refused(f"cannot list processes: {listing.stderr.strip()}")
-    ours, others = {}, []
-    executable = chrome_executable()
+    rows = []
     for line in listing.stdout.splitlines():
         pid, _, command = line.strip().partition(" ")
         command = command.lstrip()
-        # Whoever holds the profile counts, whichever Chrome it is: the old Stable, a
-        # changed app path, another channel. Only the exact executable can be ours.
         head = command.split(" --", 1)[0]
         if not head.startswith("/") or ".app/Contents/MacOS/" not in head:
             continue
         flags = command[len(head):]
         # Helpers carry --type= and share the profile flag.
-        if " --type=" in flags or not holds_profile(flags):
+        if " --type=" in flags:
+            continue
+        rows.append((pid, head, flags))
+    return rows
+
+
+def strays(rows=None):
+    """Main processes of this role's own app on the app's default profile: a plain launch, for
+    example a Dock click on the app while the watch browser was down. Only named, never touched."""
+    executable = chrome_executable()
+    return [int(pid) for pid, head, flags in (main_processes() if rows is None else rows)
+            if head == executable and re.search(r"(?:^| )--user-data-dir(?:[= ]|$)", flags) is None]
+
+
+def instances(rows=None):
+    """Chrome main processes on the profile: ({pid: Instance} of ours, [pids of all others])."""
+    ours, others = {}, []
+    executable = chrome_executable()
+    for pid, head, flags in (main_processes() if rows is None else rows):
+        # Whoever holds the profile counts, whichever Chrome it is: the old Stable, a
+        # changed app path, another channel. Only the exact executable can be ours.
+        if not holds_profile(flags):
             continue
         mode = listing_mode(flags) if head == executable else None
         confirmed = kernel_instance(int(pid)) if mode else None
@@ -440,6 +481,17 @@ def refuse_foreign_listener(ours):
         raise Refused(f"port {port()} is in use by another process ({names(owners)}); nothing changed.")
 
 
+def refuse_stray(rows=None):
+    """A signed-in launch or mode change never starts beside a Chrome Beta on its default profile: a
+    Dock click on the app starts one while the watch browser is down. Quitting it is the owner's
+    step; it is never signalled. Checked before anything is stopped or opened."""
+    stray = strays(rows) if ROLE is SIGNED_IN else []
+    if stray:
+        raise Refused(f"{ROLE.app_name[:-4]} without the watch profile runs ({names(stray)}), for example after a "
+                      "Dock click while the watch browser was down. Nothing was signalled, stopped or started. "
+                      f"Quit that one yourself (Cmd+Q), then run `{ROLE.command}` again if the keep-alive does not.")
+
+
 def require_free_profile():
     """Right before a launch: `open -n` beside a holder would hand it the request."""
     pids = holders()
@@ -447,10 +499,16 @@ def require_free_profile():
         raise foreign(pids)
 
 
-def launch(mode):
-    """Starts an instance of ours on a free profile and port."""
+def launch(mode, join=False):
+    """Starts an instance of ours on a free profile and port.
+
+    join=True opens with Launch Services' normal single-instance rule (no -n): when a Chrome
+    Beta started in the meantime (a Dock click on the app), LS reuses it, passes no switches
+    and no marker appears. That ends in a refusal and nothing is signalled or attached to.
+    """
     refuse_foreign_listener(())
     require_free_profile()
+    refuse_stray()
     app = resolve_app()[0]
     if mode == "headless":
         flags = ("--headless=new", port_flag(), profile_flag(), *ROLE.headless_flags, "--window-size=1440,900")
@@ -471,10 +529,14 @@ def launch(mode):
         return len(seen) == 1
 
     try:
-        result = run("open", "-nga", app, "--args", *flags, marker)
+        result = run("open", "-ga" if join else "-nga", app, "--args", *flags, marker)
         if result.returncode:
             raise Refused(f"open failed: {result.stderr.strip()}")
         if not wait_until(appeared):
+            if join and strays():
+                raise Refused(f"the {mode} Chrome did not start: a Chrome Beta without the watch profile "
+                              "started at the same moment and Launch Services reused it. Nothing was signalled. "
+                              "Quit that Chrome Beta yourself (Cmd+Q); the watch browser then starts.")
             raise Refused(f"the {mode} Chrome did not appear within {timeout():g} s. See `{ROLE.command} status`.")
         ((pid, chrome),) = seen.items()
         if not wait_until(lambda: instances()[0].get(pid) == chrome and serves(pid)):
@@ -507,6 +569,7 @@ def start(wanted=None):
     mode = wanted or default_mode()
     if mode == "visible":
         require_owner(mode)
+    refuse_stray()
     if ours:
         refuse_foreign_listener(ours)
         end(ours)
@@ -529,6 +592,7 @@ def dock():
         # Not start(): it lists again, and a named `visible` restarts a visible instance. Here
         # end() signals only the instance of this listing, while its record is unchanged, and
         # launch() never starts over a holder that appeared in the meantime.
+        refuse_stray()
         if ours:
             refuse_foreign_listener(ours)
             end(ours)
@@ -546,6 +610,86 @@ def dock():
         # A failure here leaves the running instance alone: it was not this call that started it.
         open_first_window(pid, chrome)
         print(f"The visible automation Chrome (pid {pid}) had no page; opened a window for it.")
+
+
+def ensure():
+    """One pass of the keep-alive (`watch` runs it in a loop): make sure the watch browser runs,
+    and say what it found. It starts visible, in the background, through Launch Services' normal
+    single-instance open. It never signals, never activates, never replaces a running instance
+    (headless included) and never starts beside a Chrome Beta that runs on its default profile,
+    which is what a Dock click on the app starts while the watch browser is down: the owner quits that one."""
+    if paused():
+        return (f"The keep-alive is paused (`{ROLE.command} stop`). "
+                f"`{ROLE.command}` starts the {ROLE.label} and clears the pause.")
+    rows = main_processes()
+    ours, others = instances(rows)
+    if others:
+        raise foreign(others)
+    if ours:
+        refuse_foreign_listener(ours)  # a running instance that does not own the port is not available
+        pid, chrome = next(iter(ours.items()))
+        return f"The {ROLE.label} already runs {chrome.mode} (pid {pid})."
+    refuse_stray(rows)
+    launch("visible", join=True)
+    return f"Started the {ROLE.label}, visible and in the background, on 127.0.0.1:{port()}."
+
+
+class Stop(Exception):
+    """TERM or INT reached the watch loop."""
+
+
+def watch_interval():
+    raw = os.environ.get("CHROME_AUTOMATION_WATCH_INTERVAL", "2")
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = 0
+    if not 0 < seconds <= 3600:
+        raise Refused(f"CHROME_AUTOMATION_WATCH_INTERVAL must be above 0 and at most 3600 seconds, not {raw!r}.")
+    return seconds
+
+
+def notify(message):
+    """A notification takes no focus. Failing to show one never ends the loop."""
+    try:
+        run("osascript", "-e", "on run argv", "-e",
+            'display notification (item 1 of argv) with title "Chrome Automation"', "-e", "end run", message)
+    except OSError:
+        pass
+
+
+def watch():
+    """The keep-alive loop the LaunchAgent runs: `ensure` every few seconds, each pass under the lock.
+
+    A pass that fails is reported once (stderr and a notification), not every pass, and the loop
+    goes on. A busy lock (sign-in, a command of the owner) only skips the pass.
+    """
+    interval = watch_interval()
+
+    def stop(_signum, _frame):
+        raise Stop()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    reported = None
+    try:
+        while True:
+            report, problem = None, False
+            try:
+                with lock("ensure"):
+                    report = ensure()
+            except Busy:
+                pass
+            except (Refused, OSError) as error:
+                report, problem = str(error), True
+            if report is not None and report != reported:
+                print(f"chrome-automation: {report}", file=sys.stderr if problem else sys.stdout, flush=True)
+                if problem:
+                    notify(report)
+                reported = report
+            time.sleep(interval)
+    except Stop:
+        return
 
 
 def stop():
@@ -579,6 +723,7 @@ def signin():
     if others:
         raise foreign(others)
     previous = next((chrome.mode for chrome in ours.values()), None)
+    refuse_stray()
     refuse_foreign_listener(ours)  # the instance could not come back afterwards
     if ours:
         end(ours)
@@ -603,11 +748,13 @@ def status():
         print(f"another Chrome holds the {ROLE.label} profile ({names(others)})")
     if not ours and not others:
         print("stopped")
+    if ROLE is SIGNED_IN and paused():
+        print(f"keep-alive paused: `{ROLE.command}` starts the {ROLE.label} and clears the pause")
 
 
 def lock(mode):
     """One start, switch, stop or sign-in at a time per role; sign-in holds it until its window is quit."""
-    directory = Path(os.environ["HOME"], ".local/state/chrome-automation")
+    directory = state_directory()
     directory.mkdir(parents=True, exist_ok=True)
     handle = open(directory / ROLE.lock, "a+")
     try:
@@ -615,7 +762,8 @@ def lock(mode):
     except BlockingIOError:
         handle.seek(0)
         holder = handle.read().strip() or "unknown"
-        raise Refused(f"another chrome-automation operation is running ({holder}); try again when it ends.")
+        handle.close()
+        raise Busy(f"another chrome-automation operation is running ({holder}); try again when it ends.")
     handle.truncate(0)
     handle.write(f"{mode}, pid {os.getpid()}\n")
     handle.flush()
@@ -655,17 +803,28 @@ def main(argv, program):
             timeout()  # refuse a nonsense duration or default mode before anything changes
             if mode in ("start", "signin"):
                 default_mode()
-            if mode in ("dock", "signin"):
+            if mode in ("dock", "signin", "ensure", "watch"):
                 require_owner(mode)
+            if mode == "watch":
+                watch()  # takes the lock itself, once per pass
+                return 0
             with lock(mode):
                 if mode == "stop":
+                    if ROLE is SIGNED_IN:
+                        # A stop stays a stop: the keep-alive waits until the owner starts the browser again.
+                        state_directory().mkdir(parents=True, exist_ok=True)
+                        pause_file().touch()
                     stop()
+                elif mode == "ensure":
+                    print(ensure())
                 elif mode == "dock":
                     dock()
                 elif mode == "signin":
                     signin()
                 else:
                     start(None if mode == "start" else mode)
+                if ROLE is SIGNED_IN and mode in ("start", *RUN_MODES, "dock", "signin"):
+                    pause_file().unlink(missing_ok=True)
     except (Refused, OSError) as error:
         print(f"chrome-automation: {error}", file=sys.stderr)
         return 1
