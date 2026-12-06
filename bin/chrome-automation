@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""The only launcher of the automation Chrome on port 9222 (`chrome-debug`).
+"""The only launcher of the two automation Chromes (`chrome-debug`, `chrome-headless`).
 
-On macOS it runs headless by default: without a window, no tool call, page popup,
-dialog or CDP script can raise one or take the owner's focus. The visible mode is
-a Chrome the owner can watch, started without being activated; some calls still
-raise or focus it (README "Browser MCP servers"). The Dock app runs `dock`, which
-asks for that visible instance and never restarts a running one. Signing in is a
-separate session that only the owner starts: a window on the same profile with NO
-debugging port, so no seat can attach to it.
+Two roles, two real browsers, each with its own bundle, profile, port and lock:
+
+- signed-in (`chrome-automation`, fish `chrome-debug`): Chrome Beta on port 9222 with
+  ~/.chrome-automation. On macOS it runs visible by default: the owner's watch
+  browser, started without being activated; some calls still raise or focus it
+  (README "Browser MCP servers"). The Dock app runs `dock`, which asks for that
+  visible instance and never restarts a running one. Signing in is a separate
+  session that only the owner starts: a window on the same profile with NO debugging
+  port, so no seat can attach to it.
+- headless (`chrome-headless`, the same file under that name): Chrome Dev on port
+  9223 with ~/.chrome-automation-headless. Without a window, no tool call, page
+  popup, dialog or CDP script can raise one or take the owner's focus. Any seat may
+  start it. It holds no sign-in, so it runs on a mock keychain.
+
+Neither role names the owner's normal Chrome (Google Chrome.app) as its browser.
 """
 
 import base64
@@ -18,6 +26,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import signal
 import socket
@@ -26,15 +35,29 @@ import sys
 import time
 from urllib.parse import urlsplit
 
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-PORT = 9222
-PORT_FLAG = f"--remote-debugging-port={PORT}"
 # A random value of this switch, which Chrome ignores, marks the process one launch created.
 MARKER_FLAG = "--chrome-automation-launch="
-VERSION_URL = f"http://127.0.0.1:{PORT}/json/version"
-LIST_URL = f"http://127.0.0.1:{PORT}/json/list"
+APP_DIRECTORIES = ("/Applications", "{home}/Applications")
 RUN_MODES = ("headless", "visible")
-MODES = ("start", *RUN_MODES, "dock", "signin", "stop", "status")
+
+# What differs between the two browsers. Nothing else is shared state: every check below
+# (bundle, profile, port, lock) reads the role, so one role never sees the other's process.
+Role = namedtuple("Role", "command label app_env app_name cask port profile_name modes default_mode "
+                          "headless_flags lock words")
+SIGNED_IN = Role(command="chrome-debug", label="automation Chrome", app_env="CHROME_AUTOMATION_APP",
+                 app_name="Google Chrome Beta.app", cask="google-chrome@beta", port=9222,
+                 profile_name=".chrome-automation", modes=RUN_MODES, default_mode="visible",
+                 headless_flags=("--restore-last-session",), lock="lock",
+                 words=("start", *RUN_MODES, "dock", "signin", "stop", "status"))
+# --use-mock-keychain: the profile holds no secrets, so the browser never asks for the
+# "Chrome Safe Storage" keychain item (Puppeteer passes it by default on macOS too).
+HEADLESS = Role(command="chrome-headless", label="headless automation Chrome", app_env="CHROME_HEADLESS_APP",
+                app_name="Google Chrome Dev.app", cask="google-chrome@dev", port=9223,
+                profile_name=".chrome-automation-headless", modes=("headless",), default_mode="headless",
+                headless_flags=("--use-mock-keychain",), lock="lock-headless",
+                words=("start", "stop", "status"))
+ROLE = SIGNED_IN  # main() picks the role once, from the name this file runs under
+_BUNDLE = {}
 # RFC 6455: the fixed GUID of the handshake, and the most this client accepts.
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_LIMIT = 65536
@@ -50,11 +73,70 @@ Instance = namedtuple("Instance", "mode arguments")
 
 
 def profile():
-    return f"{os.environ['HOME']}/.chrome-automation"
+    return f"{os.environ['HOME']}/{ROLE.profile_name}"
 
 
 def profile_flag():
     return f"--user-data-dir={profile()}"
+
+
+def port():
+    return ROLE.port
+
+
+def port_flag():
+    return f"--remote-debugging-port={port()}"
+
+
+def version_url():
+    return f"http://127.0.0.1:{port()}/json/version"
+
+
+def list_url():
+    return f"http://127.0.0.1:{port()}/json/list"
+
+
+def bundle_executable(app):
+    """The executable inside the bundle as CFBundleExecutable names it, never from the folder name."""
+    try:
+        with open(f"{app}/Contents/Info.plist", "rb") as handle:
+            name = plistlib.load(handle).get("CFBundleExecutable")
+    except Exception as error:  # unreadable, or neither an XML nor a binary plist
+        raise Refused(f"cannot read {app}/Contents/Info.plist: {error}") from error
+    if (not isinstance(name, str) or name in ("", ".", "..") or "/" in name or " --" in name
+            or any(ord(char) < 32 or char == "\x7f" for char in name)):
+        raise Refused(f"{app} names no usable executable (CFBundleExecutable {name!r}).")
+    return f"{app}/Contents/MacOS/{name}"
+
+
+def checked_app(app, origin):
+    """A bundle path that ps and the kernel can be compared against line by line."""
+    if (not app.startswith("/") or not app.endswith(".app") or " --" in app
+            or any(ord(char) < 32 or char == "\x7f" for char in app)):
+        raise Refused(f"{origin} must be the absolute path of an .app bundle, not {app!r}.")
+    return app
+
+
+def resolve_app():
+    """(bundle, executable) of this role's browser: the named app, else the first default that exists."""
+    if not _BUNDLE:
+        named = os.environ.get(ROLE.app_env)
+        home = os.environ["HOME"]
+        candidates = ([checked_app(named, ROLE.app_env)] if named else
+                      [f"{folder.format(home=home)}/{ROLE.app_name}" for folder in APP_DIRECTORIES])
+        for app in candidates:
+            if os.path.isfile(f"{app}/Contents/Info.plist"):
+                _BUNDLE.update(app=app, executable=bundle_executable(app))
+                break
+        else:
+            raise Refused(f"{ROLE.app_name[:-4]} is not installed: looked for {', '.join(candidates)}. "
+                          f"Install it with `brew install --cask --appdir=$HOME/Applications {ROLE.cask}`"
+                          f"{'' if named else f' or name its app in {ROLE.app_env}'}.")
+    return _BUNDLE["app"], _BUNDLE["executable"]
+
+
+def chrome_executable():
+    return resolve_app()[1]
 
 
 def timeout():
@@ -70,7 +152,9 @@ def timeout():
 
 
 def default_mode():
-    value = os.environ.get("CHROME_AUTOMATION_MODE") or "headless"
+    if ROLE is not SIGNED_IN:
+        return ROLE.default_mode
+    value = os.environ.get("CHROME_AUTOMATION_MODE") or ROLE.default_mode
     if value not in RUN_MODES:
         raise Refused(f"CHROME_AUTOMATION_MODE must be headless or visible, not {value!r}.")
     return value
@@ -111,14 +195,17 @@ def run_mode(switches):
         # None marks a bare switch: `--no-startup-window=` is not `--no-startup-window`.
         values.setdefault(name, []).append(value if equals else None)
     if ("" in values or values.get("user-data-dir") != [profile()]
-            or values.get("remote-debugging-port") != [str(PORT)]):
+            or values.get("remote-debugging-port") != [str(port())]):
         return None
     headless, windowless = values.get("headless"), values.get("no-startup-window")
     if headless == ["new"] and windowless is None:
-        return "headless"
-    if headless is None and windowless == [None]:
-        return "visible"
-    return None
+        mode = "headless"
+    elif headless is None and windowless == [None]:
+        mode = "visible"
+    else:
+        return None
+    # A mode this role never starts is not ours either, whatever else matches.
+    return mode if mode in ROLE.modes else None
 
 
 def listing_mode(flags):
@@ -155,7 +242,7 @@ def kernel_instance(pid):
     if record is None:
         return None
     executable, (program, *arguments) = record
-    if executable != CHROME or program != CHROME or not all(a.startswith("--") for a in arguments):
+    if executable != chrome_executable() or program != chrome_executable() or not all(a.startswith("--") for a in arguments):
         return None
     mode = run_mode([a[2:] for a in arguments])
     return Instance(mode, tuple(arguments)) if mode else None
@@ -168,16 +255,20 @@ def instances():
     if listing.returncode:
         raise Refused(f"cannot list processes: {listing.stderr.strip()}")
     ours, others = {}, []
+    executable = chrome_executable()
     for line in listing.stdout.splitlines():
         pid, _, command = line.strip().partition(" ")
         command = command.lstrip()
-        if not command.startswith(CHROME + " "):
+        # Whoever holds the profile counts, whichever Chrome it is: the old Stable, a
+        # changed app path, another channel. Only the exact executable can be ours.
+        head = command.split(" --", 1)[0]
+        if not head.startswith("/") or ".app/Contents/MacOS/" not in head:
             continue
-        flags = command[len(CHROME):]
+        flags = command[len(head):]
         # Helpers carry --type= and share the profile flag.
         if " --type=" in flags or not holds_profile(flags):
             continue
-        mode = listing_mode(flags)
+        mode = listing_mode(flags) if head == executable else None
         confirmed = kernel_instance(int(pid)) if mode else None
         if confirmed and confirmed.mode == mode:
             ours[int(pid)] = confirmed
@@ -193,10 +284,10 @@ def holders():
 
 
 def port_owners():
-    listing = run("lsof", "-nP", "-t", f"-iTCP:{PORT}", "-sTCP:LISTEN")
+    listing = run("lsof", "-nP", "-t", f"-iTCP:{port()}", "-sTCP:LISTEN")
     # lsof exits 1 without output when nothing listens.
     if listing.returncode not in (0, 1):
-        raise Refused(f"cannot inspect port {PORT}: {listing.stderr.strip()}")
+        raise Refused(f"cannot inspect port {port()}: {listing.stderr.strip()}")
     return {int(pid) for pid in listing.stdout.split()}
 
 
@@ -204,7 +295,7 @@ def serves(pid):
     """The port belongs to this process alone and answers as a DevTools endpoint."""
     if port_owners() != {pid}:
         return False
-    probe = run("curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "2", "-o", os.devnull, VERSION_URL)
+    probe = run("curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "2", "-o", os.devnull, version_url())
     return probe.returncode == 0
 
 
@@ -220,17 +311,17 @@ def ask_devtools(url):
 
 
 def has_page():
-    targets = ask_devtools(LIST_URL)
+    targets = ask_devtools(list_url())
     # Without a type for every target, "no page" cannot be concluded.
     if not (isinstance(targets, list) and all(
             isinstance(target, dict) and isinstance(target.get("type"), str) and target["type"] for target in targets)):
-        raise Refused(f"unexpected answer from {LIST_URL}.")
+        raise Refused(f"unexpected answer from {list_url()}.")
     return any(target.get("type") == "page" for target in targets)
 
 
 def debugger_path():
     """The path of the browser's WebSocket as the port reports it; host and port stay ours."""
-    path = urlsplit(ask_devtools(VERSION_URL)["webSocketDebuggerUrl"]).path
+    path = urlsplit(ask_devtools(version_url())["webSocketDebuggerUrl"]).path
     if not re.fullmatch(r"/devtools/browser/[A-Za-z0-9-]+", path):
         raise Refused(f"unexpected DevTools WebSocket path {path!r}.")
     return path
@@ -243,7 +334,7 @@ def create_background_window(path):
     """
     deadline = time.monotonic() + timeout()
     received = bytearray()
-    sock = socket.create_connection(("127.0.0.1", PORT), timeout=timeout())
+    sock = socket.create_connection(("127.0.0.1", port()), timeout=timeout())
 
     def wait():
         left = deadline - time.monotonic()
@@ -268,7 +359,7 @@ def create_background_window(path):
     try:
         key = base64.b64encode(os.urandom(16)).decode()
         wait()
-        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nUpgrade: websocket\r\n"
+        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port()}\r\nUpgrade: websocket\r\n"
                       f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                       "Sec-WebSocket-Version: 13\r\n\r\n").encode())
         while b"\r\n\r\n" not in received:
@@ -321,7 +412,7 @@ def open_first_window(pid, chrome):
 
     def still_listening():
         if instances()[0].get(pid) != chrome or port_owners() != {pid}:
-            raise Refused(f"port {PORT} no longer belongs to the launched Chrome (pid {pid}).")
+            raise Refused(f"port {port()} no longer belongs to the launched Chrome (pid {pid}).")
 
     try:
         still_listening()
@@ -337,15 +428,16 @@ def names(pids):
 
 
 def foreign(pids):
-    return Refused(f"another Chrome holds the automation profile ({names(pids)}), for example a window. "
-                   "Quit that Chrome yourself (Cmd+Q), then run `chrome-debug` again.")
+    return Refused(f"another Chrome holds the {ROLE.label} profile ({names(pids)}), for example a window "
+                   "or the Chrome that ran before the channel change. "
+                   f"Quit that Chrome yourself (Cmd+Q), then run `{ROLE.command}` again.")
 
 
 def refuse_foreign_listener(ours):
     """Nothing is stopped or opened while another process owns the port."""
     owners = port_owners() - set(ours)
     if owners:
-        raise Refused(f"port {PORT} is in use by another process ({names(owners)}); nothing changed.")
+        raise Refused(f"port {port()} is in use by another process ({names(owners)}); nothing changed.")
 
 
 def require_free_profile():
@@ -359,11 +451,12 @@ def launch(mode):
     """Starts an instance of ours on a free profile and port."""
     refuse_foreign_listener(())
     require_free_profile()
+    app = resolve_app()[0]
     if mode == "headless":
-        flags = ("--headless=new", PORT_FLAG, profile_flag(), "--restore-last-session", "--window-size=1440,900")
+        flags = ("--headless=new", port_flag(), profile_flag(), *ROLE.headless_flags, "--window-size=1440,900")
     else:
         # Without a startup window Chrome does not activate itself (measured, README).
-        flags = (PORT_FLAG, profile_flag(), "--no-startup-window")
+        flags = (port_flag(), profile_flag(), "--no-startup-window")
     marker = MARKER_FLAG + os.urandom(16).hex()
 
     def launched():
@@ -378,15 +471,15 @@ def launch(mode):
         return len(seen) == 1
 
     try:
-        result = run("open", "-nga", "Google Chrome", "--args", *flags, marker)
+        result = run("open", "-nga", app, "--args", *flags, marker)
         if result.returncode:
             raise Refused(f"open failed: {result.stderr.strip()}")
         if not wait_until(appeared):
-            raise Refused(f"the {mode} Chrome did not appear within {timeout():g} s. See `chrome-debug status`.")
+            raise Refused(f"the {mode} Chrome did not appear within {timeout():g} s. See `{ROLE.command} status`.")
         ((pid, chrome),) = seen.items()
         if not wait_until(lambda: instances()[0].get(pid) == chrome and serves(pid)):
-            raise Refused(f"the {mode} Chrome (pid {pid}) was not ready on port {PORT} after {timeout():g} s. "
-                          "See `chrome-debug status`.")
+            raise Refused(f"the {mode} Chrome (pid {pid}) was not ready on port {port()} after {timeout():g} s. "
+                          f"See `{ROLE.command} status`.")
         if mode == "visible":
             open_first_window(pid, chrome)
     except BaseException:  # Ctrl-C too: a visible instance must not stay without a window
@@ -406,10 +499,10 @@ def start(wanted=None):
     if ours and (wanted is None or (wanted == "headless" and {c.mode for c in ours.values()} == {"headless"})):
         pid, chrome = next(iter(ours.items()))
         if not serves(pid):
-            raise Refused(f"the {chrome.mode} automation Chrome ({names(ours)}) does not serve port {PORT}. "
-                          "Run `chrome-debug stop`, then `chrome-debug`.")
-        print(f"The automation Chrome already runs {chrome.mode} on 127.0.0.1:{PORT} (pid {pid}). "
-              "`chrome-debug headless` or `chrome-debug visible` switches.")
+            raise Refused(f"the {chrome.mode} {ROLE.label} ({names(ours)}) does not serve port {port()}. "
+                          f"Run `{ROLE.command} stop`, then `{ROLE.command}`.")
+        switches = (" `chrome-debug headless` or `chrome-debug visible` switches." if ROLE is SIGNED_IN else "")
+        print(f"The {ROLE.label} already runs {chrome.mode} on 127.0.0.1:{port()} (pid {pid}).{switches}")
         return
     mode = wanted or default_mode()
     if mode == "visible":
@@ -418,7 +511,7 @@ def start(wanted=None):
         refuse_foreign_listener(ours)
         end(ours)
     launch(mode)
-    print(f"The automation Chrome runs {mode} on 127.0.0.1:{PORT}.")
+    print(f"The {ROLE.label} runs {mode} on 127.0.0.1:{port()}.")
 
 
 def dock():
@@ -440,11 +533,11 @@ def dock():
             refuse_foreign_listener(ours)
             end(ours)
         launch("visible")
-        print(f"The automation Chrome runs visible on 127.0.0.1:{PORT}.")
+        print(f"The automation Chrome runs visible on 127.0.0.1:{port()}.")
         return
     refuse_foreign_listener(ours)
     if not serves(pid):
-        raise Refused(f"the visible automation Chrome ({names(ours)}) does not serve port {PORT}. "
+        raise Refused(f"the visible automation Chrome ({names(ours)}) does not serve port {port()}. "
                       "`chrome-debug visible` restarts it.")
     if has_page():
         print(f"The automation Chrome already runs visible (pid {pid}); nothing was restarted or activated. "
@@ -478,7 +571,7 @@ def end(targets):
     # A process on its way out may stop being confirmed before it is gone.
     if not wait_until(lambda: not set(targets) & holders()):
         raise Refused(f"the automation Chrome ({names(targets)}) did not exit within {timeout():g} s of SIGTERM.")
-    print("Stopped the automation Chrome.")
+    print(f"Stopped the {ROLE.label}.")
 
 
 def signin():
@@ -493,7 +586,7 @@ def signin():
     print("Opening the sign-in window. It has no debugging port. Quit it with Cmd+Q to return to automation.",
           flush=True)
     # -W returns when this Chrome instance quits.
-    window = run("open", "-W", "-na", "Google Chrome", "--args", profile_flag(), "--restore-last-session")
+    window = run("open", "-W", "-na", resolve_app()[0], "--args", profile_flag(), "--restore-last-session")
     if not wait_until(lambda: not holders()):
         raise Refused("a Chrome still holds the automation profile. Quit it, then run `chrome-debug`.")
     start(previous)
@@ -505,18 +598,18 @@ def status():
     ours, others = instances()
     for pid, chrome in ours.items():
         state = "ready" if serves(pid) else "NOT ready"
-        print(f"{chrome.mode} (pid {pid}), port {PORT} {state}")
+        print(f"{chrome.mode} (pid {pid}), port {port()} {state}")
     if others:
-        print(f"another Chrome holds the automation profile ({names(others)})")
+        print(f"another Chrome holds the {ROLE.label} profile ({names(others)})")
     if not ours and not others:
         print("stopped")
 
 
 def lock(mode):
-    """One start, switch, stop or sign-in at a time; sign-in holds it until its window is quit."""
+    """One start, switch, stop or sign-in at a time per role; sign-in holds it until its window is quit."""
     directory = Path(os.environ["HOME"], ".local/state/chrome-automation")
     directory.mkdir(parents=True, exist_ok=True)
-    handle = open(directory / "lock", "a+")
+    handle = open(directory / ROLE.lock, "a+")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -531,7 +624,7 @@ def lock(mode):
 
 def start_elsewhere():
     """Linux and WSL keep the previous chrome-debug launch."""
-    child = subprocess.Popen(["google-chrome", PORT_FLAG, profile_flag()], stdin=subprocess.DEVNULL,
+    child = subprocess.Popen(["google-chrome", port_flag(), profile_flag()], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         # A running Chrome takes the request over and this process exits at once.
@@ -542,15 +635,19 @@ def start_elsewhere():
         raise Refused(f"google-chrome exited with status {code}.")
 
 
-def main(argv):
+def main(argv, program):
+    global ROLE
+    # The same file runs as `chrome-headless` (a symlink): the name picks the role.
+    ROLE = HEADLESS if Path(program).name == "chrome-headless" else SIGNED_IN
     mode = argv[0] if argv else "start"
-    if len(argv) > 1 or mode not in MODES:
-        print(f"Usage: chrome-automation [{'|'.join(MODES)}]", file=sys.stderr)
+    if len(argv) > 1 or mode not in ROLE.words:
+        print(f"Usage: {Path(program).name} [{'|'.join(ROLE.words)}]", file=sys.stderr)
         return 2
     try:
         if run("uname", "-s").stdout.strip() != "Darwin":
-            if mode != "start":
-                raise Refused(f"`{mode}` works on macOS only.")
+            if mode != "start" or ROLE is not SIGNED_IN:
+                raise Refused(f"`{mode}` works on macOS only." if ROLE is SIGNED_IN
+                              else f"{ROLE.command} works on macOS only.")
             start_elsewhere()
         elif mode == "status":
             status()
@@ -578,4 +675,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], sys.argv[0]))

@@ -133,10 +133,15 @@ cask "crisp", args: { appdir: "~/Applications" } # custom HiDPI + smooth scaling
                           # to move a pinned/rebuilt machine forward.
 cask "stats"
 cask "font-jetbrains-mono-nerd-font"
-cask "google-chrome"      # daily browsing AND (as separate instance via `chrome-debug`
-                          # fish fn, own data dir) the :9222 automation browser for the
-                          # chrome-devtools MCP. Unsigned Chromium failed MIC Conditional
-                          # Access (tested 2026-07-31) — signed Chrome for both roles.
+cask "google-chrome"      # daily browsing ONLY: it never gets a debug port. Unsigned Chromium
+                          # failed MIC Conditional Access (tested 2026-07-31) — the automation
+                          # browsers are signed Google builds too, as their own apps:
+cask "google-chrome@beta", args: { appdir: "~/Applications" } # the signed-in WATCH browser (:9222,
+                          # `chrome-debug`, Dock app "Chrome Automation", own data dir). Its own
+                          # bundle id (com.google.Chrome.beta) keeps a click on the normal Chrome
+                          # Dock icon from activating it. ~/Applications: /Applications needs sudo.
+cask "google-chrome@dev", args: { appdir: "~/Applications" } # the headless automation browser
+                          # (:9223, `chrome-headless`, no sign-in). Same reason for ~/Applications.
 # cask "logitech-g-hub"  # REMOVED 2026-08-19. Installed only to write a fixed
                           # lighting profile into the G515's ONBOARD MEMORY; once
                           # written, the keyboard keeps it with G HUB uninstalled,

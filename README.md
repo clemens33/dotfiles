@@ -393,53 +393,108 @@ Antigravity, and links `claude/browser-mcp.json` to
 and runs `@playwright/mcp@0.0.84` through `ae-browser-rec playwright-base`.
 Update the Chrome DevTools pin in that file, in `codex/config.toml`, in
 `opencode/opencode.jsonc` and in the commands below together.
-`chrome-devtools` needs Chrome with the DevTools port 9222 (`chrome-debug`);
-`playwright` launches its own browser.
+`chrome-devtools` needs the signed-in watch browser on port 9222 (`chrome-debug`),
+`chrome-devtools-headless` the headless browser on port 9223 (`chrome-headless`),
+and `playwright` launches its own browser.
 
 Playwright keeps automatically named artifacts out of Git workspaces in
 `~/.local/share/ae/playwright-output/<UTC>-<session>-<seat>-<pid>/` and prunes
 launch directories older than 14 days. Explicit filenames still resolve against the workspace.
 
-`playwright` runs `--headless`. The automation Chrome on port 9222 is headless
-by default on macOS too (2026-12-03): without a window, no tool call, popup or
-dialog can take your focus or raise a window over your work. In a live run on a
-throwaway profile (2026-12-04) the headless start, a foreground `new_page`,
-`bringToFront`, `window.open`, an alert and a `target=_blank` click opened no
-window. A visible mode lets you watch the seats, but it cannot promise that (see
-below).
+`playwright` runs `--headless`.
 
-`bin/chrome-automation` is the only launcher, and the fish function
-`chrome-debug` calls it. In another shell, run `chrome-automation` with the same
-arguments. Never start Chrome with `--remote-debugging-port` any
-other way.
+#### Three browsers (2026-12-06)
+
+A click on the Google Chrome icon in the Dock used to activate the automation
+Chrome instead of starting yours, because both were `com.google.Chrome`. Each
+browser is now its own Google-signed app with its own bundle id, profile and
+port:
+
+| Browser | App | Data | Port | MCP server | Started by |
+|---|---|---|---|---|---|
+| Your normal Chrome | Google Chrome | the default | none, never | none | you |
+| Signed-in watch browser | Google Chrome Beta | `~/.chrome-automation` | 9222 | `chrome-devtools`, behind `ae-browser-watch-guard` | you: the Dock app "Chrome Automation" or `chrome-debug` |
+| Headless browser | Google Chrome Dev | `~/.chrome-automation-headless` | 9223 | `chrome-devtools-headless` | any seat: `chrome-headless` |
+
+Seat guidance: **work headless by default** (`chrome-devtools-headless`; run
+`chrome-headless` first, it starts Dev only when none runs). Work that you
+want to watch, or that needs your login, goes to the watch browser on 9222. A
+seat never starts that browser. If it does not run, the seat asks you to click
+the Dock entry "Chrome Automation". The headless profile holds no sign-in: do not
+sign in there. It runs on a mock keychain (`--use-mock-keychain`), so Dev never
+asks for the keychain item "Chrome Safe Storage".
+
+Both apps are Homebrew casks installed into `~/Applications` (`macos/Brewfile`;
+`/Applications` needs sudo): `brew install --cask --appdir=$HOME/Applications
+google-chrome@beta google-chrome@dev`. The launcher looks in `/Applications`
+first, then `~/Applications`; `CHROME_AUTOMATION_APP` and `CHROME_HEADLESS_APP` name
+another bundle. Chrome Beta's icon is the Chrome logo with a blue BETA ribbon, so
+the Dock tile differs from your normal Chrome at a glance. The headless browser has no Dock
+entry. Dev is Google's weekly channel and updates itself (the cask is `auto_updates`);
+`brew upgrade --cask --greedy google-chrome@dev` adds it to Homebrew's upgrade check and
+upgrades only when a newer version exists. It replaced Canary on 2026-12-06 because Canary
+is a daily build; a Canary install may stay or go.
+An older Chrome may reject or misread a profile that a newer Chrome wrote. On 2026-12-06 one
+Canary run took `~/.chrome-automation-headless` to 161.0.8204.0, newer than the installed Dev
+161.0.8198.0. Dev has not opened that profile (the live check used a throwaway profile). The
+profile holds no sign-in: if `chrome-headless` does not start for that reason, move it aside
+under an unused name (`mv ~/.chrome-automation-headless ~/.chrome-automation-headless.canary-$(date +%Y%m%d-%H%M%S)`)
+or wait for the next Dev update.
+
+`bin/chrome-automation` is the only launcher. The fish function `chrome-debug`
+calls it for the watch browser. `chrome-headless` is the same file under its
+second name (`bin/chrome-headless`, a symlink) and runs the headless browser. In
+another shell, run `chrome-automation` (watch) or `chrome-headless` with the same
+arguments. Never start Chrome with `--remote-debugging-port` any other way. The two
+launchers use separate locks, profile flags, port checks and process records: each
+signals only its own instance, and both can run at once.
 
 | Command | Effect on macOS |
 |---|---|
-| `chrome-debug` (or `chrome-debug start`) | Makes sure the automation Chrome runs. If none runs, starts the default mode: headless, or what `CHROME_AUTOMATION_MODE` names (`headless` or `visible`). A running instance keeps its mode. |
-| `chrome-debug headless` | Switches to headless. Nothing to do when it already runs headless. |
+| `chrome-debug` (or `chrome-debug start`) | For you only (the default mode is visible). Makes sure the watch browser runs. If none runs, starts the default mode: visible, or what `CHROME_AUTOMATION_MODE` names (`headless` or `visible`). A running instance keeps its mode. |
+| `chrome-debug headless` | Rare: runs the signed-in profile headless on 9222. Switches to it; nothing to do when it already runs headless. |
 | `chrome-debug visible` | For you only. Starts a watchable instance that has not been the front app, or restarts the running one into it, and opens its first window in the background. |
 | `chrome-debug dock` | For you only. What the Dock app "Chrome Automation" runs: it brings up the visible mode and never restarts a running visible instance (see below). |
 | `chrome-debug signin` | For you only. Stops the instance and opens a window on the same profile without a debugging port, so no seat can attach. Quit it with Cmd+Q: the mode that ran before starts again. |
-| `chrome-debug stop` | Stops the instance with SIGTERM. |
+| `chrome-debug stop` | Stops the watch browser with SIGTERM. |
 | `chrome-debug status` | Names the mode and the process, and changes nothing. |
+| `chrome-headless` (or `start`) | Starts the headless Dev on 9223 when none runs (any seat may). |
+| `chrome-headless stop` / `status` | Stops it with SIGTERM / names the process and changes nothing. |
 
 `visible`, `dock` and `signin` are refused when `AE_SESSION` or `CLAUDECODE` is
-set, and so is a bare start that would launch visible because of
-`CHROME_AUTOMATION_MODE`: a guard against accidental use, not an authorization
-boundary. Switching, stop and signin signal only an instance that both `ps` and
-the kernel's process record identify as ours, and only while that record is
-unchanged. Any other Chrome on the profile, such as a window you opened without
-these commands, is refused and never signalled.
+set, and so is a bare start that would launch visible (the default): a guard
+against accidental use, not an authorization boundary. Switching, stop and signin
+signal only an instance that both `ps` and the kernel's process record identify as
+ours (the app's `CFBundleExecutable`, the role's profile and port), and only while
+that record is unchanged. Any other Chrome on the profile, such as a window you
+opened without these commands or a Chrome that ran there before the channel change,
+is refused and never signalled.
+
+#### Focus guard for the watch browser
+
+`chrome-devtools` (9222) runs behind `ae-browser-watch-guard`, a stdio filter in
+front of the pinned server. It forces `new_page` `background=true` (missing, false
+and non-boolean all become true), removes `select_page` `bringToFront`, and refuses
+`new_page` with `isolatedContext` with a tool error: chrome-devtools-mcp 1.8.0 ignores
+`background` for an isolated context, so the page would open in the foreground. Use
+`chrome-devtools-headless` for isolated pages. Everything else passes byte for byte,
+and `tools/list` still advertises the two options. The guard does not stop pages
+that raise themselves (`window.open`, `target=_blank`, alerts) or other tools: see
+"Visible mode" below. Codex (`codex/config.toml`) and the recording route
+(`browser-mcp-rec.json`, `ae-browser-rec`) still reach 9222 without it.
 
 #### Dock app "Chrome Automation"
 
 A click on the Dock entry asks to watch, so it opens the visible mode, never
-headless. `CHROME_AUTOMATION_MODE` has no effect on it.
+headless. `CHROME_AUTOMATION_MODE` has no effect on it. The app wears the Chrome Beta
+icon (copied from the installed Beta at generation time into the app's own bundle,
+never into Google's) and carries a `CHROME_AUTOMATION_APP` named at generation, so a
+Dock click opens the same browser the icon shows.
 
 | State at the click | What happens |
 |---|---|
 | Nothing runs | Starts the visible mode. |
-| Our headless instance runs | Stops it and starts the visible mode. Its open tabs are lost, and a seat in the middle of a task loses its pages. |
+| Our headless instance runs (`chrome-debug headless`) | Stops it and starts the visible mode. Its open tabs are lost, and a seat in the middle of a task loses its pages. |
 | Our visible instance runs and has a page | Nothing is restarted or activated, and all tabs stay. Its window can lie behind your other windows; you find it yourself. A click into it makes it the front app (see below for what seats can do after that). |
 | Our visible instance runs without a page | Opens a window with an empty tab through the debugging port. If that fails, the instance stays. |
 | Our visible instance runs but does not answer on the port | Refused. Nothing is restarted; `chrome-debug visible` in a terminal restarts it. |
@@ -481,6 +536,12 @@ The following was measured on throwaway profiles with chrome-devtools-mcp 1.8.0
 | Raises its window to just under your front window, without focus | `new_page` without `background` or with `false` when a window exists; `new_page` with `isolatedContext`; `select_page` with `bringToFront=true`; a `target=_blank` click; `window.open`; an alert on the active tab |
 | Takes focus | `new_page` without `background=true` while no window exists, for example after every window of the instance is gone again |
 
+These runs used Chrome 158 (Stable) and the unguarded server; they were not repeated on
+Chrome Beta. Behind the guard these raising cases are prevented: `new_page` without
+`background` or with `false`, `new_page` with `isolatedContext` (refused) and `select_page`
+with `bringToFront=true`. Still open: the `target=_blank` click, `window.open` and an alert
+on the active tab.
+
 The `-rec` pin (1.14.0 with `--background-new-pages`) kept every `new_page`
 quiet, but `bringToFront`, `target=_blank` and `window.open` still raised.
 
@@ -499,20 +560,38 @@ settings, Spaces, full-screen apps and several displays.
 
 #### First use and limits
 
-One-time change on a Mac that ran the older launchers: run `./install`, quit a
-windowed automation Chrome that the old Dock app started (Cmd+Q), run
-`scripts/chrome-automation-app.sh` so that the Dock app "Chrome Automation" runs
-`chrome-automation dock`, then run `chrome-debug`. Sign in with `chrome-debug
-signin` in a terminal. An instance that the former `chrome-debug` started counts
-as visible mode. Sign-in kept across the modes and MIC Conditional Access in
-headless Chrome: not verified. On Linux and WSL `chrome-debug` starts a windowed
-Chrome with the port, as before, and `headless`, `visible`, `dock`, `signin`,
+One-time change on a Mac that ran the earlier launchers (do it in this order):
+
+1. Stop the old automation Chrome with the OLD launcher: `chrome-debug stop`
+   (after the merge this launcher treats an old Google Chrome instance on the profile
+   as foreign and refuses it; quit it with Cmd+Q then).
+2. `brew install --cask --appdir=$HOME/Applications google-chrome@beta google-chrome@dev`
+   (or `brew bundle --file macos/Brewfile`), then `./install` (links `chrome-headless` and
+   `ae-browser-watch-guard`).
+3. `scripts/chrome-automation-app.sh` regenerates the Dock app with the Beta icon.
+4. Click the Dock entry "Chrome Automation".
+
+Keychain: the signed-in profile's cookies are encrypted with the keychain item
+"Chrome Safe Storage". Beta uses the same item, because the item name depends on the
+branding, not the channel (Chromium `components/os_crypt/common/keychain_password_mac.mm`).
+A matching name is necessary but not sufficient: the item's access list can trust only
+the app that created it, so Beta may ask for access on its first start. On this Mac
+(2026-12-06) it did not ask. A control on throwaway profiles showed that Beta reads the
+persistent cookies that Stable wrote, without a prompt (3 of 3; the session cookies were
+gone in that control). If a prompt does appear, allow it once ("Always Allow") and never
+choose "Reset To Defaults". The real automation profile held 575 cookies in the old
+instance and 46 after the first Beta start (counts only). The control rules out a
+keychain failure for persistent cookies but does not classify the drop, so the production
+M365 sign-in is not verified: if a page asks you to sign in, run `chrome-debug signin`. Beta migrates
+the profile forward on first start (Chrome 160; Stable cannot reopen it), and only these
+launchers use it. MIC Conditional Access in the visible Beta: not verified. On Linux and WSL `chrome-debug` starts a windowed Chrome
+with the port, as before; `chrome-headless`, `headless`, `visible`, `dock`, `signin`,
 `stop` and `status` are macOS only.
 
 Playwright is also off where a project `.mcp.json` declares it: `claude/settings.json`
 sets `disabledMcpjsonServers: ["playwright"]` for all three Claude homes. The
 assistant repo's `.mcp.json` stays as it is. The ae profiles `sonnet55x-web`,
-`sonnet55x-p-web` and `opus55h-mic-web` (both servers, through `--mcp-config`)
+`sonnet55x-p-web` and `opus55h-mic-web` (every server in the file, through `--mcp-config`)
 and `sol62h-web` (chrome-devtools only, through `-c`) opt in at spawn; they
 live in `~/.ae/config`, not in this repo. `./install` must have created the
 symlink before the first `-web` seat starts.
@@ -524,16 +603,26 @@ not be shown to work.
 
 | Harness | Opt-in command | Verified |
 |---|---|---|
-| Claude Code | `claude --mcp-config=$HOME/.config/ae/browser-mcp.json` (both servers). Keep the `=`: the option is variadic, so a space lets it swallow the next word. | yes, with stub servers in a temp `CLAUDE_CONFIG_DIR`: the file adds to the user and project servers, and a same-named `playwright` from the file connects while `disabledMcpjsonServers` lists it |
+| Claude Code | `claude --mcp-config=$HOME/.config/ae/browser-mcp.json` (all three servers: `chrome-devtools`, `chrome-devtools-headless`, `playwright`). Keep the `=`: the option is variadic, so a space lets it swallow the next word. | yes, with stub servers in a temp `CLAUDE_CONFIG_DIR`: the file adds to the user and project servers, and a same-named `playwright` from the file connects while `disabledMcpjsonServers` lists it |
 | Codex | `codex -c mcp_servers.chrome-devtools.enabled=true` (chrome-devtools only) | yes (`codex mcp list`: `disabled` by default, `enabled` with the flag) |
-| OpenCode | `OPENCODE_CONFIG_CONTENT='{"mcp":{"servers":{"chrome-devtools":{"type":"local","command":["npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"],"disabled":false}}}}' opencode --standalone`. The default is `"disabled": true`: OpenCode 2 has no `enabled` key and drops it. | default: `opencode debug config --standalone` keeps `disabled: true` for the repo file. Opt-in: not verified: a stub server never showed as connected (`opencode mcp list` exits first), and the opt-in value overriding the file value is not shown |
-| Grok | In the project: `grok mcp add --scope project chrome-devtools -- npx -y chrome-devtools-mcp@1.8.0 --browser-url=http://127.0.0.1:9222 --no-usage-statistics --no-performance-crux`. The default `--scope user` is replaced by the next install. | `./.grok/config.toml` written as expected; server start not exercised |
-| Antigravity (`agy`) | Machine-wide only: `agy mcp add chrome-devtools npx -y chrome-devtools-mcp@1.8.0 --browser-url=http://127.0.0.1:9222 --no-usage-statistics --no-performance-crux`, then `agy mcp remove chrome-devtools`. The next `./install` removes it again. | `mcp_config.json` written as expected; server start not exercised |
-| Copilot CLI | Workspace file `./.mcp.json` with `{"mcpServers":{"chrome-devtools":{"type":"local","command":"npx","args":["-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"],"env":{},"tools":["*"]}}}` in a trusted folder. | not verified for this server: the workspace-file mechanism is the one the OpenDesign row above verified, but listing it would start chrome-devtools; `--additional-mcp-config` not verified |
+| OpenCode | `OPENCODE_CONFIG_CONTENT='{"mcp":{"servers":{"chrome-devtools":{"type":"local","command":["ae-browser-watch-guard","npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"],"disabled":false}}}}' opencode --standalone`. The default is `"disabled": true`: OpenCode 2 has no `enabled` key and drops it. | default: `opencode debug config --standalone` keeps `disabled: true` for the repo file. Opt-in: not verified: a stub server never showed as connected (`opencode mcp list` exits first), and the opt-in value overriding the file value is not shown |
+| Grok | In the project: `grok mcp add --scope project chrome-devtools -- ae-browser-watch-guard npx -y chrome-devtools-mcp@1.8.0 --browser-url=http://127.0.0.1:9222 --no-usage-statistics --no-performance-crux`. The default `--scope user` is replaced by the next install. | `./.grok/config.toml` written as expected; server start not exercised |
+| Antigravity (`agy`) | Machine-wide only: `agy mcp add chrome-devtools ae-browser-watch-guard npx -y chrome-devtools-mcp@1.8.0 --browser-url=http://127.0.0.1:9222 --no-usage-statistics --no-performance-crux`, then `agy mcp remove chrome-devtools`. The next `./install` removes it again. | `mcp_config.json` written as expected; server start not exercised |
+| Copilot CLI | Workspace file `./.mcp.json` with `{"mcpServers":{"chrome-devtools":{"type":"local","command":"ae-browser-watch-guard","args":["npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"],"env":{},"tools":["*"]}}}` in a trusted folder. | not verified for this server: the workspace-file mechanism is the one the OpenDesign row above verified, but listing it would start chrome-devtools; `--additional-mcp-config` not verified |
 | Muse Code | No on-demand route documented; `./install` removes a user-level `chrome-devtools` from `~/.config/muse/settings.json`. | not verified |
 
 Versions checked: Claude Code 2.1.319, Codex 0.167.0, Grok 1.0.77, OpenCode 2.2.6,
-Antigravity 1.5.3, Copilot CLI 1.0.107.
+Antigravity 1.5.3, Copilot CLI 1.0.107. The commands above were checked before the
+guard prefix (2026-12-06) and the prefix itself was not re-run in these harnesses; the
+Claude entries are covered by `tests/test-chrome-focus-guard.sh` (fake `npx`), the
+OpenCode and Codex definitions by `tests/test-browser-mcp.sh`.
+
+`chrome-devtools-headless` is the same pinned server on port 9223 without a guard
+(nothing to raise): in `claude/browser-mcp.json` and `opencode/opencode.jsonc`
+(`disabled: true`). Codex gets only the 9222 browser for now (its unguarded
+`chrome-devtools`, off by default): `codex/config.toml` has no `chrome-devtools-headless`
+and no guard. For the other harnesses use the rows above with `:9223` and
+without the guard.
 
 #### Recording (opt-in)
 
