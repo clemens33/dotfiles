@@ -522,7 +522,7 @@ watch browser running, and Cmd+Q on it brings it back within a few seconds, with
 | State at the click on the Beta tile | What happens |
 |---|---|
 | The watch browser runs, with a window | The app comes to the front (a click activates the app; Chrome shows its windows). The dot stays under the tile. |
-| It runs, its windows are minimized or all closed | Chrome handles the reopen of the app: it restores or opens a window (measured: see "Measured" below). |
+| It runs, its windows are minimized or all closed | Chrome handles the reopen of the app: it restores or opens a window (expected from Chrome's behavior; not yet measured on this Mac, see "Not measured"). |
 | Quit a second ago (Cmd+Q), the agent has not restarted it yet | Launch Services starts a plain Chrome Beta on its default profile, without the port. The agent names it in a notification and waits: it never starts beside it and never signals it. You quit that Chrome Beta (Cmd+Q) and the watch browser starts in the background. |
 | After `chrome-debug stop` (paused) | The same plain Chrome Beta. Quit it (Cmd+Q), then run `chrome-debug`. |
 | The agent is not enabled | The same plain Chrome Beta, with no keep-alive. Quit it (Cmd+Q), then run `chrome-debug` or enable the agent. |
@@ -585,9 +585,12 @@ Automation" entry, activates it the same way), `new_page` without `background`,
 `new_page background=true`, a screenshot and evaluate stayed quiet. To get the
 quiet state back, run `chrome-debug visible` again, or `chrome-debug headless`.
 
-Not measured: the click on the Dock entry itself and its notification (the
-generated launcher ran once, from a test copy of the app with another port and
-one more Chrome switch), other calls after activation, alerts and `window.open`
+Measured on this Mac (2026-12-06, no window involved): the keep-alive agent loaded by launchd
+(`scripts/chrome-automation-watch.sh enable`, Python 3.9 from the Command Line Tools, minimal PATH) runs
+`watch` for minutes at about 0.6 % of one core and 25-35 MB, with no growing file count, and reports that
+the instance already runs; `disable` unloads it and deletes its plist. Not measured: a click on the Beta
+tile (front window, running dot, minimized and closed windows), the quiet restart after a quit and the
+cold click, because they put Chrome windows on your screen and need a slot you name; other calls after activation, alerts and `window.open`
 after activation, 1.14.0 after activation, your real profile and its startup
 settings, Spaces, full-screen apps and several displays.
 
