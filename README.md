@@ -458,6 +458,7 @@ signals only its own instance, and both can run at once.
 | `chrome-debug signin` | For you only. Stops the instance and opens a window on the same profile without a debugging port, so no seat can attach. Quit it with Cmd+Q: the mode that ran before starts again. |
 | `chrome-debug stop` | Stops the watch browser with SIGTERM and pauses it: no seat starts it until you start the browser again (`chrome-debug`, `visible`, `headless`, `dock` or `signin` clear the pause). |
 | `chrome-debug status` | Names the mode and the process, and the pause. Changes nothing. |
+| `chrome-automation dockclick` | The Dock-click helper (LaunchAgent, see "Dock-click helper"). Turns a fresh plain Chrome Beta into the watch browser. Not for seats or terminals. |
 | `chrome-headless` (or `start`) | Starts the headless Dev on 9223 when none runs (any seat may). |
 | `chrome-headless ensure` | The on-demand start of the headless browser: starts it when none runs, else changes nothing. |
 | `chrome-headless stop` / `status` | Stops it with SIGTERM / names the process and changes nothing. |
@@ -488,7 +489,7 @@ it forwards a tool call, it runs `chrome-automation ensure` (9222) or
 | The browser serves its port | The call is sent. |
 | Nothing runs | The browser starts in the background (watch: visible, without activation) and the call is sent. This also holds for a seat that used it before you quit it. |
 | After `chrome-debug stop` (watch) | Tool error: the browser is paused until you run `chrome-debug`. |
-| A plain Chrome Beta runs (a Dock click while the watch browser was down) | Tool error that names it. You quit it (Cmd+Q). Nothing signals it. |
+| A plain Chrome Beta runs (a Dock click while the watch browser was down) | With the Dock-click helper enabled, a fresh one becomes the watch browser within seconds; a call in that window may wait on the lock or get one tool error. Otherwise, and for an older one: tool error that names it; you quit it (Cmd+Q). |
 | Another process holds the profile or the port | Tool error that names the process. Nothing is signalled or started. |
 | A sign-in window is open, or the start fails or hangs | Tool error. The call is not sent. The next call is a fresh try. |
 
@@ -550,25 +551,66 @@ The tile opens the watch browser only while that browser runs. A started Chrome 
 debugging port cannot be attached to, and Chrome 136 and later ignore `--remote-debugging-port` on
 the default data directory ([Chrome blog](https://developer.chrome.com/blog/remote-debugging-port)).
 A policy or a symlinked data directory cannot add the port to a plain launch of the app. When the
-watch browser is down, start it with `chrome-debug`, not with the tile.
+watch browser is down, start it with `chrome-debug`, not with the tile, unless the Dock-click
+helper below is enabled: it turns that plain start into the watch browser.
 
 | State at the click on the Beta tile | What happens |
 |---|---|
 | The watch browser runs, with a window | The app comes to the front (a click activates the app; Chrome shows its windows). The dot stays under the tile. |
 | It runs, its windows are minimized or all closed | Chrome handles the reopen of the app: it restores or opens a window (expected from Chrome's behavior; not yet measured on this Mac, see "Not measured"). |
-| Nothing of it runs (quit, `stop`, after a login) | Launch Services starts a plain Chrome Beta on its default profile, without the port. Quit it (Cmd+Q), then run `chrome-debug`. |
+| Nothing of it runs (quit, `stop`, after a login) | Launch Services starts a plain Chrome Beta on its default profile, without the port. With the Dock-click helper enabled, it quits that Chrome Beta and starts the watch browser in front (and clears a `stop` pause). Without it, quit it (Cmd+Q), then run `chrome-debug`. |
 | `chrome-debug headless` runs on 9222 | The click reaches a process without a window: nothing appears. `chrome-debug visible` switches to the visible mode. |
 
 Every signed-in start or mode change (`chrome-debug`, `visible`, `headless`, `dock`, `signin`, `ensure`)
 refuses while such a plain Chrome Beta runs, before it stops or opens anything, and names the
-process. Only you quit it: a start beside it would give you two Chrome Beta processes on one Dock
-tile. `chrome-debug stop` still works. The race between the check and the start closes in the launcher: `ensure` opens Beta with Launch
+process. None of them signals it: a start beside it would give you two Chrome Beta processes on one
+Dock tile. Only the Dock-click helper quits one, and only a fresh one (below); an older one is yours
+to quit. `chrome-debug stop` still works. The race between the check and the start closes in the launcher: `ensure` opens Beta with Launch
 Services' normal single-instance rule (no `-n`). A Chrome Beta that starts at the same moment is
 reused by Launch Services, no start marker appears, and `ensure` ends with a refusal. The other modes
 keep `open -n`.
 
 The older launcher app (`scripts/chrome-automation-app.sh`, `chrome-debug dock`) still works as an
 optional entry. It is no longer pinned.
+
+#### Dock-click helper
+
+An opt-in LaunchAgent, `at.clemens.chrome-automation-dockclick`, runs `chrome-automation dockclick`
+from login on (owner decision D65, 2026-12-07). It waits on macOS launch notifications for Chrome Beta
+(NSWorkspace, through a small `osascript` JavaScript bridge) and sleeps between launches: near-zero
+idle CPU (measured 2026-12-07: 0.0 % in `ps`, 0.08 s of CPU in 20 s, about 30 MB resident). It never starts Chrome Beta on its own: Cmd+Q on
+the watch browser stays a quit, and `chrome-debug stop` keeps it down until the next click.
+
+When a launch arrives, it converts only this process: the kernel's record (`KERN_PROCARGS2`) shows
+the Beta executable with no argument at all, the app's bundle id is `com.google.Chrome.beta`, and the
+process started at most 15 s ago (kernel start time). Under the launcher's lock it then:
+
+1. checks the same pid, start time and arguments again, and refuses (signals nothing) when another
+   process holds the profile or port 9222, or another plain Chrome Beta runs;
+2. checks the identity again and sends SIGTERM to that pid (Chrome ends the session on SIGTERM,
+   [chrome_browser_main_posix.cc](https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/chrome_browser_main_posix.cc)); after 10 s, and
+   only if the kernel still shows the same process, one SIGKILL, then at most 5 s; a process that is
+   gone before the SIGTERM ends the conversion, and nothing starts;
+3. starts the watch browser through the normal visible launch, clears the `stop` pause once it serves
+   (a click means "start"; a failed start keeps the pause and, unlike `chrome-debug`, signals nothing:
+   a watch instance left without a window is named in the log), and brings exactly that pid to the front
+   (`NSRunningApplication`, which never launches, at most 5 s). macOS 14 and later may refuse the
+   activation of a background agent; the log then says so and the watch browser still serves.
+
+Never signalled: your normal Chrome, Chrome Dev (9223), Canary, the watch browser, and any Chrome Beta
+started with arguments (a profile, a helper, anything). A Chrome Beta that ran before the helper
+started, or is older than 15 s, keeps today's refusal. A seat's `ensure` during a conversion waits on
+the lock and then finds the one watch browser. Each conversion and each skipped launch is logged to
+`~/.local/state/chrome-automation/dockclick.log` with the pids.
+
+```
+scripts/chrome-automation-dockclick.sh enable    # write the agent plist, load it (login and now)
+scripts/chrome-automation-dockclick.sh status    # read-only: plist and launchd state
+scripts/chrome-automation-dockclick.sh disable   # unload it and delete its plist (rollback)
+```
+
+`./install` does not enable it. The plist is generated, not linked; the agent runs
+`~/.local/bin/chrome-automation`, which `./install` links.
 
 #### Visible mode: what can still raise or focus
 
