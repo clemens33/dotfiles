@@ -21,6 +21,11 @@ Two roles, two real browsers, each with its own bundle, profile, port and lock:
 runs it before each browser tool call. It starts the browser when none runs, in the
 background, and otherwise changes nothing.
 
+`dockclick` is the Dock-click helper a LaunchAgent runs (scripts/chrome-automation-dockclick.sh):
+when a plain Chrome Beta appears (a Dock click or Spotlight while the watch browser is down), it
+quits exactly that fresh process and starts the watch browser in its place, in front. It never
+starts Chrome Beta on its own, so a quit stays a quit.
+
 Neither role names the owner's normal Chrome (Google Chrome.app) as its browser.
 """
 
@@ -54,7 +59,7 @@ SIGNED_IN = Role(command="chrome-debug", label="automation Chrome", app_env="CHR
                  app_name="Google Chrome Beta.app", cask="google-chrome@beta", port=9222,
                  profile_name=".chrome-automation", modes=RUN_MODES, default_mode="visible",
                  headless_flags=("--restore-last-session",), lock="lock",
-                 words=("start", *RUN_MODES, "dock", "signin", "stop", "status", "ensure"))
+                 words=("start", *RUN_MODES, "dock", "signin", "stop", "status", "ensure", "dockclick"))
 # --use-mock-keychain: the profile holds no secrets, so the browser never asks for the
 # "Chrome Safe Storage" keychain item (Puppeteer passes it by default on macOS too).
 HEADLESS = Role(command="chrome-headless", label="headless automation Chrome", app_env="CHROME_HEADLESS_APP",
@@ -67,6 +72,12 @@ _BUNDLE = {}
 # RFC 6455: the fixed GUID of the handshake, and the most this client accepts.
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_LIMIT = 65536
+# `dockclick` converts only Chrome Beta, and only a launch at most this many seconds old.
+BETA_BUNDLE = "com.google.Chrome.beta"
+FRESH_SECONDS = 15
+# Bounds of the stray's quit: SIGTERM (Chrome's own graceful shutdown), then one SIGKILL.
+TERM_SECONDS = 10
+KILL_SECONDS = 5
 
 
 class Refused(Exception):
@@ -190,8 +201,8 @@ def run(*argv):
     return subprocess.run(argv, capture_output=True, text=True)
 
 
-def wait_until(condition):
-    deadline = time.monotonic() + timeout()
+def wait_until(condition, limit=None):
+    deadline = time.monotonic() + (timeout() if limit is None else limit)
     while True:
         if condition():
             return True
@@ -290,7 +301,8 @@ def main_processes():
 
 def strays(rows=None):
     """Main processes of this role's own app on the app's default profile: a plain launch, for
-    example a Dock click on the app while the watch browser was down. Only named, never touched."""
+    example a Dock click on the app while the watch browser was down. Named here and refused by
+    every start; only `dockclick` may quit one, and only a fresh one it saw appear (convert())."""
     executable = chrome_executable()
     return [int(pid) for pid, head, flags in (main_processes() if rows is None else rows)
             if head == executable and re.search(r"(?:^| )--user-data-dir(?:[= ]|$)", flags) is None]
@@ -479,8 +491,9 @@ def refuse_foreign_listener(ours):
 
 def refuse_stray(rows=None):
     """A signed-in launch or mode change never starts beside a Chrome Beta on its default profile: a
-    Dock click on the app starts one while the watch browser is down. Quitting it is the owner's
-    step; it is never signalled. Checked before anything is stopped or opened."""
+    Dock click on the app starts one while the watch browser is down. Quitting an older one is the
+    owner's step: no start signals it, and `dockclick` quits only a fresh one it saw appear.
+    Checked before anything is stopped or opened."""
     stray = strays(rows) if ROLE is SIGNED_IN else []
     if stray:
         raise Refused(f"{ROLE.app_name[:-4]} without the watch profile runs ({names(stray)}), for example after a "
@@ -495,12 +508,15 @@ def require_free_profile():
         raise foreign(pids)
 
 
-def launch(mode, join=False):
-    """Starts an instance of ours on a free profile and port.
+def launch(mode, join=False, rollback=True):
+    """Starts an instance of ours on a free profile and port and returns its pid.
 
     join=True opens with Launch Services' normal single-instance rule (no -n): when a Chrome
     Beta started in the meantime (a Dock click on the app), LS reuses it, passes no switches
     and no marker appears. That ends in a refusal and nothing is signalled or attached to.
+
+    rollback=False (the Dock-click helper, which may signal only a stray): a visible instance that
+    fails before its first window is left running and named in the refusal, never signalled.
     """
     refuse_foreign_listener(())
     require_free_profile()
@@ -540,9 +556,13 @@ def launch(mode, join=False):
                           f"See `{ROLE.command} status`.")
         if mode == "visible":
             open_first_window(pid, chrome)
+        return pid
     except BaseException:  # Ctrl-C too: a visible instance must not stay without a window
         left = launched() if mode == "visible" else {}
-        if left:
+        if left and not rollback:
+            print(f"chrome-automation: the visible instance ({names(left)}) has no window and is left running; "
+                  f"`{ROLE.command} visible` restarts it, `{ROLE.command} stop` stops it.", file=sys.stderr)
+        elif left:
             print("chrome-automation: stopping the visible instance that has no window.", file=sys.stderr)
             end(left)
         raise
@@ -714,9 +734,223 @@ def status():
         print(f"paused: no seat starts it; `{ROLE.command}` starts the {ROLE.label} and clears the pause")
 
 
+# The launch observer of `dockclick`: one pid line per launch of the bundle id in argv[0], from
+# NSWorkspace's launch notification, so the helper sleeps on a pipe between launches. It sees only
+# launches after it started: a Chrome Beta that already ran never appears.
+LAUNCH_OBSERVER = r"""
+ObjC.import('AppKit');
+function run(argv) {
+  var wanted = argv[0];
+  var out = $.NSFileHandle.fileHandleWithStandardOutput;
+  function emit(text) { out.writeData($(text + '\n').dataUsingEncoding($.NSUTF8StringEncoding)); }
+  ObjC.registerSubclass({
+    name: 'ChromeAutomationDockClick',
+    methods: {
+      'launched:': {
+        types: ['void', ['id']],
+        implementation: function (note) {
+          var app = note.userInfo.objectForKey('NSWorkspaceApplicationKey');
+          if (app && !app.isNil() && ObjC.unwrap(app.bundleIdentifier) === wanted) emit(String(app.processIdentifier));
+        }
+      }
+    }
+  });
+  var observer = $.ChromeAutomationDockClick.alloc.init;
+  $.NSWorkspace.sharedWorkspace.notificationCenter.addObserverSelectorNameObject(
+    observer, 'launched:', $.NSWorkspaceDidLaunchApplicationNotification, $());
+  emit('ready');
+  while (true) $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(3600));
+}
+"""
+
+# Brings exactly one running process to the front. It never launches anything: a pid that is gone
+# or now belongs to another app (argv[1] is the bundle id it must have) is refused.
+ACTIVATE = r"""
+ObjC.import('AppKit');
+function run(argv) {
+  var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]));
+  if (app.isNil() || ObjC.unwrap(app.bundleIdentifier) !== argv[1]) return 'refused';
+  // AllWindows | IgnoringOtherApps; macOS 14 and later ignore the second and may refuse.
+  return app.activateWithOptions(3) ? 'activated' : 'refused';
+}
+"""
+
+
+def bundle_identifier():
+    app = resolve_app()[0]
+    try:
+        with open(f"{app}/Contents/Info.plist", "rb") as handle:
+            return plistlib.load(handle).get("CFBundleIdentifier")
+    except Exception as error:  # unreadable, or neither an XML nor a binary plist
+        raise Refused(f"cannot read {app}/Contents/Info.plist: {error}") from error
+
+
+def process_birth(pid):
+    """(seconds, microseconds) of the process start as the kernel holds it (KERN_PROC_PID), or None.
+
+    With the pid it names one process: a reused pid has another birth."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    name = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(name, 4, None, ctypes.byref(size), None, ctypes.c_size_t(0)) or size.value < 16:
+        return None
+    buffer = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(name, 4, buffer, ctypes.byref(size), None, ctypes.c_size_t(0)) or size.value < 16:
+        return None
+    # kinfo_proc starts with extern_proc, whose first member holds p_starttime (struct timeval).
+    data = buffer.raw
+    return (int.from_bytes(data[0:8], sys.byteorder, signed=True),
+            int.from_bytes(data[8:12], sys.byteorder, signed=True))
+
+
+def age(birth):
+    return time.time() - (birth[0] + birth[1] / 1e6)
+
+
+def plain_beta(pid, birth=None, fresh=True):
+    """The kernel's record of pid is Chrome Beta started without a single argument (what a Dock
+    click, Spotlight or `open -b` starts), born at birth if given and at most FRESH_SECONDS ago.
+    Returns the birth, or None. Any argument at all (a profile, a helper --type, anything a person
+    or a script passed) makes the process ineligible, under every spelling of every switch."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    if bundle_identifier() != BETA_BUNDLE:
+        return None
+    record = kernel_record(pid)
+    if record is None:
+        return None
+    executable, arguments = record
+    if executable != chrome_executable() or list(arguments) != [chrome_executable()]:
+        return None
+    born = process_birth(pid)
+    if born is None or (birth is not None and tuple(born) != tuple(birth)):
+        return None
+    if fresh and not 0 <= age(born) <= FRESH_SECONDS:
+        return None
+    return tuple(born)
+
+
+def gone(pid, birth):
+    born = process_birth(pid)
+    return born is None or tuple(born) != tuple(birth)
+
+
+def quit_stray(pid, birth):
+    """SIGTERM, then at most one SIGKILL, to exactly this process; each signal right after the
+    kernel confirmed it again. A process gone before the first signal ends the conversion: the
+    owner may have quit it, or the pid may be another process's now."""
+    if plain_beta(pid, birth) is None:
+        raise Refused(f"pid {pid} is no longer the fresh plain Chrome Beta; nothing was signalled.")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        raise Refused(f"pid {pid} quit before the signal; nothing was started.") from None
+    if wait_until(lambda: gone(pid, birth), min(TERM_SECONDS, timeout())):
+        return
+    if plain_beta(pid, birth, fresh=False) is None:
+        if gone(pid, birth):
+            return
+        raise Refused(f"pid {pid} changed after SIGTERM; no SIGKILL was sent and nothing was started.")
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    if not wait_until(lambda: gone(pid, birth), min(KILL_SECONDS, timeout())):
+        raise Refused(f"pid {pid} did not exit after SIGTERM and SIGKILL; nothing was started.")
+
+
+ACTIVATE_SECONDS = 5
+
+
+def activate_watch(pid):
+    """Brings the running watch browser to the front; never starts one. False when macOS refused,
+    or did not answer within ACTIVATE_SECONDS (the lock must not wait on it)."""
+    try:
+        answer = subprocess.run(["osascript", "-l", "JavaScript", "-e", ACTIVATE, str(pid), BETA_BUNDLE],
+                                capture_output=True, text=True, timeout=ACTIVATE_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False
+    return answer.returncode == 0 and answer.stdout.strip() == "activated"
+
+
+def log_line(text, error=False):
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time()))
+    print(f"{stamp} dockclick: {text}", file=sys.stderr if error else sys.stdout, flush=True)
+
+
+def convert(pid, birth):
+    """Turns the fresh plain Chrome Beta pid into the watch browser, under the launcher's lock.
+
+    Order: confirm it is still fresh, refuse on any other holder of the profile or the port and on
+    any other plain Chrome Beta (nothing signalled), quit exactly it, start the watch browser
+    visible through the normal launch, clear the pause, bring it to the front. The pause clears
+    once the replacement serves: the click meant "start", and a later quit must stay down only
+    after a later `stop`. A refused or timed-out activation is logged, not a failure: the watch
+    browser runs and seats work. A failed start keeps the pause. A seat's `ensure` meanwhile
+    waits on the lock and then finds the one watch browser."""
+    # The wait for the lock never outlasts the freshness bound.
+    with lock("dockclick", wait=max(0.0, FRESH_SECONDS - age(birth))):
+        if plain_beta(pid, birth) is None:
+            raise Refused(f"pid {pid} is no longer a fresh plain Chrome Beta; nothing was signalled.")
+        rows = main_processes()
+        ours, others = instances(rows)
+        if others:
+            raise foreign(others)
+        refuse_foreign_listener(ours)
+        refuse_stray([row for row in rows if row[0] != str(pid)])
+        # A headless or not serving instance of ours could not become the front window.
+        if any(chrome.mode != "visible" or not serves(p) for p, chrome in ours.items()):
+            raise Refused(f"the {ROLE.label} ({names(ours)}) runs, but not as a serving visible instance; "
+                          f"nothing was signalled. `{ROLE.command} visible` switches it.")
+        quit_stray(pid, birth)
+        serving = [p for p in instances()[0] if serves(p)]
+        # rollback=False: this helper never signals the watch instance, not even its own failed start.
+        watch = serving[0] if serving else launch("visible", join=True, rollback=False)
+        if not (instances()[0].get(watch) and serves(watch)):
+            raise Refused(f"the watch browser (pid {watch}) stopped before it came to the front.")
+        pause_file().unlink(missing_ok=True)
+        front = activate_watch(watch)
+    log_line(f"converted stray pid {pid} (born {birth[0]}.{birth[1]:06d}) -> watch pid {watch}"
+             + ("" if front else "; macOS did not bring it to the front"))
+
+
+def launch_events():
+    """Pids of launches of Chrome Beta, as the launch observer reports them, until it ends."""
+    observer = subprocess.Popen(["osascript", "-l", "JavaScript", "-e", LAUNCH_OBSERVER, BETA_BUNDLE],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    try:
+        for line in observer.stdout:
+            word = line.strip()
+            if word == "ready":
+                log_line(f"watching launches of {BETA_BUNDLE} (observer pid {observer.pid})")
+            elif word.isdigit():
+                yield int(word)
+    finally:
+        observer.terminate()
+        observer.wait()
+
+
+def dockclick():
+    """The helper the LaunchAgent runs. Ends with a refusal when the observer ends: launchd
+    starts it again."""
+    if bundle_identifier() != BETA_BUNDLE:
+        raise Refused(f"{resolve_app()[0]} is not Chrome Beta ({BETA_BUNDLE}); `dockclick` converts nothing.")
+    for pid in launch_events():
+        try:
+            birth = plain_beta(pid)
+            if birth is None:
+                log_line(f"pid {pid}: not a fresh plain Chrome Beta; left alone.")
+                continue
+            convert(pid, birth)
+        except (Refused, OSError) as error:
+            log_line(f"pid {pid}: {error}", error=True)
+    raise Refused("the launch observer ended.")
+
+
 def lock(mode, wait=0):
-    """One start, switch, stop or sign-in at a time per role; sign-in holds it until its window is quit.
-    Only `ensure` waits for it: seats that call at the same time share one start."""
+    """One start, switch, stop, sign-in or Dock-click conversion at a time per role; sign-in holds it
+    until its window is quit. Only `ensure` and `dockclick` wait for it: seats that call at the same
+    time share one start, and a conversion waits at most until its stray is no longer fresh."""
     directory = state_directory()
     directory.mkdir(parents=True, exist_ok=True)
     handle = open(directory / ROLE.lock, "a+")
@@ -780,6 +1014,9 @@ def main(argv, program):
                 ensure()  # takes the lock itself, and only when it has to
                 print(f"The {ROLE.label} serves 127.0.0.1:{port()}.")
                 return 0
+            if mode == "dockclick":
+                dockclick()  # takes the lock itself, once per conversion
+                return 1  # unreachable today: dockclick() ends with a refusal; never fall through to start
             with lock(mode):
                 if mode == "stop":
                     if ROLE is SIGNED_IN:
