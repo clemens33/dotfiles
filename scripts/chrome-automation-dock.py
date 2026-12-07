@@ -6,7 +6,7 @@ and fronts its window on a click, under a tile of that app. The older tile of th
 bundle (at.clemens.chrome-automation) never could. This command replaces that one tile by
 the Beta tile at the same index and leaves every other Dock entry as it is.
 
-Run it by hand, once, after `scripts/chrome-automation-watch.sh enable` (./install does not run it):
+Run it by hand, once (./install does not run it):
 
     scripts/chrome-automation-dock.py plan      show the change, write nothing (default)
     scripts/chrome-automation-dock.py apply     back up the Dock settings, write, restart the Dock once

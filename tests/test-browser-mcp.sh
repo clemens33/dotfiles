@@ -50,12 +50,13 @@ jq_true() { # jq_true <file> <filter...>
 CD_DEF='{"type":"stdio","command":"npx","args":["-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"],"env":{}}'
 PW_DEF='{"command":"ae-browser-rec","args":["playwright-base"],"env":{"DISPLAY":""}}'
 # Three browsers (2026-12-06): the signed-in watch browser's server runs behind the focus guard, the
-# headless one beside it on :9223. codex stays on the pre-change definition until its entry is decided.
+# headless one beside it on :9223 runs behind the same command, which only starts its browser on demand
+# (2026-12-07). codex stays on the pre-change definition until its entry is decided.
 CD_GUARDED='{"type":"stdio","command":"ae-browser-watch-guard","args":["npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"],"env":{}}'
-CD_HEADLESS='{"type":"stdio","command":"npx","args":["-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9223","--no-usage-statistics","--no-performance-crux"],"env":{}}'
+CD_HEADLESS='{"type":"stdio","command":"ae-browser-watch-guard","args":["npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9223","--no-usage-statistics","--no-performance-crux"],"env":{}}'
 # The same pins as command arrays (opencode shape).
 CD_CMD='["ae-browser-watch-guard","npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"]'
-CD_HEADLESS_CMD='["npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9223","--no-usage-statistics","--no-performance-crux"]'
+CD_HEADLESS_CMD='["ae-browser-watch-guard","npx","-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9223","--no-usage-statistics","--no-performance-crux"]'
 CD_ARGS='["-y","chrome-devtools-mcp@1.8.0","--browser-url=http://127.0.0.1:9222","--no-usage-statistics","--no-performance-crux"]'
 
 SOURCE=$ROOT/claude/mcpServers.json
@@ -74,7 +75,7 @@ check 'claude/browser-mcp.json holds exactly chrome-devtools, chrome-devtools-he
     jq_true "$OPTIN" '.mcpServers | keys == ["chrome-devtools", "chrome-devtools-headless", "playwright"]'
 check 'chrome-devtools in the opt-in file is the pinned server behind the watch guard on :9222' \
     jq_true "$OPTIN" --argjson want "$CD_GUARDED" '.mcpServers["chrome-devtools"] == $want'
-check 'chrome-devtools-headless in the opt-in file is the pinned server on :9223 without a guard' \
+check 'chrome-devtools-headless in the opt-in file is the pinned server on :9223 behind the on-demand start' \
     jq_true "$OPTIN" --argjson want "$CD_HEADLESS" '.mcpServers["chrome-devtools-headless"] == $want'
 check 'base playwright selects the non-recording launcher mode with DISPLAY empty' \
     jq_true "$OPTIN" --argjson want "$PW_DEF" '.mcpServers.playwright == $want'

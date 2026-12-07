@@ -118,7 +118,7 @@ with tempfile.TemporaryDirectory(prefix='watch-guards-') as tmp:
         host.reset({OURS: visible, **stray}, listener=OURS)
         host.command('stop')
         check([call for call in host.calls if call[0] == 'signal'] == [('signal', OURS, 15)], host.calls)
-        (host.home / '.local/state/chrome-automation/paused').unlink()  # `stop` paused the keep-alive
+        (host.home / '.local/state/chrome-automation/paused').unlink()  # `stop` paused the on-demand start
 
         # ensure: ours runs and a stray too: nothing to start, nothing to report.
         host.reset({OURS: visible, **stray}, listener=OURS)

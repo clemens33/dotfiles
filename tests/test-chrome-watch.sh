@@ -1,5 +1,6 @@
 #!/bin/sh
-# Offline acceptance of the signed-in watch lifecycle through the launcher's CLI.
+# Offline acceptance of the signed-in watch lifecycle through the launcher's CLI: `ensure`, the
+# pause that `stop` sets, and the words that clear it. tests/test-chrome-ensure.sh has the rest.
 set -eu
 ROOT=${CHROME_FOCUS_ROOT:-$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P)}
 python3 - "$ROOT/bin/chrome-automation" <<'PY'
@@ -14,7 +15,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 from unittest.mock import patch
 
 source = importlib.machinery.SourceFileLoader('watch_launcher', sys.argv[1])
@@ -25,7 +25,6 @@ source.exec_module(launcher)
 WATCH_PID = 410001
 OTHER_PID = 410002
 PORT = '--remote-debugging-port=9222'
-real_kill = os.kill
 
 
 class Host:
@@ -39,14 +38,12 @@ class Host:
         info.write_bytes(plistlib.dumps({'CFBundleIdentifier': 'com.google.Chrome.beta',
                                          'CFBundleExecutable': 'Google Chrome Beta'}))
         self.beta = str(self.app / 'Contents/MacOS/Google Chrome Beta')
-        self.receipt = base / 'watch-receipt'
         self.reset()
 
     def reset(self, *, processes=None, listener=None):
         self.processes = processes or {}
         self.listener = listener
         self.calls = []
-        self.fail_next_ps = False
         self.native_click_during_open = False
 
     def run(self, *args):
@@ -55,9 +52,6 @@ class Host:
         if name == 'uname':
             return subprocess.CompletedProcess(args, 0, 'Darwin\n', '')
         if name == 'ps':
-            if self.fail_next_ps:
-                self.fail_next_ps = False
-                return subprocess.CompletedProcess(args, 1, '', 'fixture ps failure')
             listing = ''.join(f'{pid} {" ".join(argv)}\n' for pid, argv in self.processes.items())
             return subprocess.CompletedProcess(args, 0, listing, '')
         if name == 'lsof':
@@ -82,8 +76,6 @@ class Host:
                 # The external interactive process has quit when `open -W` returns.
                 self.processes.pop(WATCH_PID)
             return subprocess.CompletedProcess(args, 0, '', '')
-        if name == 'osascript':
-            return subprocess.CompletedProcess(args, 0, '', '')
         raise AssertionError(f'unexpected external call {args}')
 
     def kernel_record(self, pid):
@@ -101,16 +93,15 @@ class Host:
 
     def cdp_window(self, path):
         self.calls.append(('cdp_window', path))
-        self.receipt.touch()
 
     def mutations(self):
         return [call for call in self.calls if Path(call[0]).name in ('open', 'signal', 'cdp_window')]
 
-    def command(self, *words, rc=0, program='chrome-automation', **env):
+    def command(self, *words, rc=0, **env):
         stdout, stderr = io.StringIO(), io.StringIO()
         launcher._BUNDLE.clear()
         with patch.dict(os.environ, env), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            actual = launcher.main(words, program)
+            actual = launcher.main(words, 'chrome-automation')
         output = stdout.getvalue() + stderr.getvalue()
         assert actual == rc, f'{words}: expected exit {rc}, got {actual}: {output}'
         return output
@@ -129,46 +120,6 @@ def check_visible_launch(host):
     assert host.profile in flags and PORT in flags and '--no-startup-window' in flags
     assert not any(flag.startswith('--headless') for flag in flags)
     assert window[0] == 'cdp_window'
-
-
-def check_loop(host):
-    host.receipt.unlink(missing_ok=True)
-    host.reset()
-    host.fail_next_ps = True
-    child = os.fork()
-    if child == 0:
-        try:
-            launcher._BUNDLE.clear()
-            os.environ['CHROME_AUTOMATION_WATCH_INTERVAL'] = '0.1'
-            code = launcher.main(('watch',), 'chrome-automation')
-        except BaseException:
-            code = 123
-        os._exit(code)
-    reaped = False
-    try:
-        deadline = time.monotonic() + 8
-        while not host.receipt.exists() and time.monotonic() < deadline:
-            found, status = os.waitpid(child, os.WNOHANG)
-            if found:
-                reaped = True
-                raise AssertionError(f'watch stopped after one failed pass (wait status {status})')
-            time.sleep(0.02)
-        assert host.receipt.exists(), 'watch did not recover from the failed pass'
-        real_kill(child, signal.SIGTERM)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            found, status = os.waitpid(child, os.WNOHANG)
-            if found:
-                reaped = True
-                assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
-                return
-            time.sleep(0.02)
-        raise AssertionError('watch did not exit after SIGTERM')
-    finally:
-        if not reaped:
-            with contextlib.suppress(ProcessLookupError):
-                real_kill(child, signal.SIGKILL)
-            os.waitpid(child, 0)
 
 
 with tempfile.TemporaryDirectory(prefix='watch-launcher-') as tmp:
@@ -194,8 +145,7 @@ with tempfile.TemporaryDirectory(prefix='watch-launcher-') as tmp:
         assert not host.mutations(), host.calls
         host.reset(processes={OTHER_PID: [host.beta]})
         message = host.command('ensure', rc=1)
-        assert ('quit' in message.lower() or any('quit' in ' '.join(call).lower()
-                for call in host.calls if Path(call[0]).name == 'osascript')), message
+        assert 'quit' in message.lower(), message
         assert not host.mutations(), host.calls
         host.reset()
         host.native_click_during_open = True
@@ -211,19 +161,12 @@ with tempfile.TemporaryDirectory(prefix='watch-launcher-') as tmp:
         assert host.pause.exists(), 'stop must persist the pause'
         assert 'paused' in host.command('status').lower()
         host.reset()
-        host.command('ensure')
+        assert 'paused' in host.command('ensure', rc=1).lower()
         assert not host.mutations(), host.calls
         for word in ('start', 'visible', 'headless', 'dock', 'signin'):
             host.reset()
             host.pause.touch()
             host.command(word)
             assert not host.pause.exists(), f'{word} did not clear the pause'
-        host.reset()
-        for word in ('ensure', 'watch'):
-            for variable in ('AE_SESSION', 'CLAUDECODE'):
-                host.command(word, rc=1, **{variable: 'fixture-seat'})
-            host.command(word, rc=2, program='chrome-headless')
-        assert not host.mutations(), host.calls
-        check_loop(host)
-print('PASS: Chrome watch ensure, pause, recovery and termination')
+print('PASS: Chrome watch ensure, pause and recovery')
 PY

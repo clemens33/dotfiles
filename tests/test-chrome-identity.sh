@@ -167,7 +167,7 @@ with tempfile.TemporaryDirectory(prefix='chrome-identity-') as scratch:
         (home / 'processes').write_text(ps)
         (home / 'kernel').write_text(json.dumps(records or {}))
         (home / 'listeners').write_text(json.dumps(listeners or {}))
-        # The keep-alive pause is host state too: an earlier `stop` of the watch browser must not leak in.
+        # The pause file is host state too: an earlier `stop` of the watch browser must not leak in.
         (home / '.local/state/chrome-automation/paused').unlink(missing_ok=True)
 
     def invoke(*args, environment=env):
