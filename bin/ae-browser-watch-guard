@@ -1,7 +1,13 @@
 #!/usr/bin/env node
-// Stdio guard in front of the chrome-devtools MCP server that drives the signed-in
-// WATCH browser (port 9222). It keeps that browser from being raised over the owner's
-// work by the two chrome-devtools-mcp 1.8.0 calls that do it on purpose:
+// Stdio guard in front of the chrome-devtools MCP server of the two automation browsers.
+//
+// On demand: before it forwards a tool call, it runs `<launcher> ensure`, which starts the
+// browser when none runs and waits until the port serves. Nothing starts before a tool call.
+// A failed or hung start is answered with a tool error and the call is not sent.
+//
+// Focus guard, for the signed-in WATCH browser (port 9222) only: it keeps that browser from
+// being raised over the owner's work by the two chrome-devtools-mcp 1.8.0 calls that do it
+// on purpose:
 //
 //   new_page    `background` is forced to true. `isolatedContext` is refused with a tool
 //               error: 1.8.0 ignores `background` for an isolated context, so the page
@@ -10,21 +16,45 @@
 //
 // Usage: ae-browser-watch-guard <server command> [arguments...]
 //
+// The server's --browser-url picks the browser:
+//   http://127.0.0.1:9222  `chrome-automation ensure`, focus guard
+//   http://127.0.0.1:9223  `chrome-headless ensure`, no rewrite
+//   anything else          no start, focus guard
+// The launchers are the ones beside this command (~/.local/bin after ./install).
+//
 // Every other client frame and every server frame reaches its destination as the same
 // bytes. The guard does not rewrite tools/list: the schemas still advertise `background`
 // and `bringToFront`. Not covered: page-generated popups, alerts, window.open and
 // target=_blank, and every tool other than these two (README "Browser MCP servers").
 'use strict';
 const {spawn} = require('node:child_process');
+const path = require('node:path');
 const {setTimeout: delay} = require('node:timers/promises');
 
 const CLIENT_FRAME_BYTES = 16 * 1024 * 1024;
 const SERVER_FRAME_BYTES = 32 * 1024 * 1024;
 const GUARDED = new Set(['new_page', 'select_page']);
+const BROWSERS = [
+  {port: 9222, launcher: 'chrome-automation', guard: true},
+  {port: 9223, launcher: 'chrome-headless', guard: false},
+];
+// How long a launcher may take to roll back after SIGINT before it is killed.
+const LAUNCHER_GRACE_MS = 3000;
+const LAUNCHER_STDERR_CHARS = 2000;
+// Frames read ahead while a browser starts. A client waits for its tool call, so it sends a few at most.
+const HELD_FRAMES = 256;
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const guardedCall = message => isObject(message) && message.method === 'tools/call' &&
   isObject(message.params) && GUARDED.has(message.params.name);
+const toolCall = message => isObject(message) && message.method === 'tools/call' &&
+  message.id !== undefined && message.id !== null;
+
+function browserOf(command) {
+  const urls = command.filter(argument => argument.startsWith('--browser-url='));
+  const known = BROWSERS.find(({port}) => urls.length === 1 && urls[0] === `--browser-url=http://127.0.0.1:${port}`);
+  return known ?? {guard: true};
+}
 
 function toolError(id, text) {
   return {jsonrpc: '2.0', id, result: {content: [{type: 'text', text}], isError: true}};
@@ -96,8 +126,54 @@ function parse(frame) {
   }
 }
 
+// Runs `<launcher> ensure`. `done` resolves with nothing once the browser serves, else with the
+// reason. The launcher has its own bounds (CHROME_AUTOMATION_TIMEOUT per step); this one also ends
+// a launcher that hangs. It runs in its own process group, so its helpers end with it.
+function startBrowser({launcher}) {
+  const command = path.join(path.dirname(process.argv[1]), launcher);
+  const configured = Number(process.env.CHROME_AUTOMATION_TIMEOUT);
+  const seconds = 5 * (configured > 0 && configured <= 600 ? configured : 20) + 5;
+  const child = spawn(command, ['ensure'], {detached: true, stdio: ['ignore', 'ignore', 'pipe']});
+  const closed = new Promise(resolve => child.once('close', resolve));
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', text => { stderr = (stderr + text).slice(-LAUNCHER_STDERR_CHARS); });
+  const kill = signal => { try { process.kill(-child.pid, signal); } catch { /* gone */ } };
+  let stopped;
+  let force;
+  let settled = false;
+  const stop = reason => {
+    if (settled || stopped !== undefined || child.pid === undefined) return;
+    stopped = reason;
+    kill('SIGINT'); // the launcher's own rollback of an unfinished start runs
+    force = setTimeout(() => kill('SIGKILL'), LAUNCHER_GRACE_MS);
+  };
+  const bound = setTimeout(() => stop(`${launcher} ensure did not finish within ${seconds} s.`), seconds * 1000);
+  const done = new Promise(resolve => {
+    const finish = reason => {
+      settled = true;
+      clearTimeout(bound);
+      clearTimeout(force);
+      resolve(reason);
+    };
+    child.once('error', error => finish(`cannot run ${command}: ${error.message}`));
+    child.once('exit', async (code, signal) => {
+      // After an abort nothing of the group may stay: a helper can outlive the launcher.
+      if (stopped !== undefined) kill('SIGKILL');
+      await within(closed, 500);
+      child.stderr.destroy();
+      // A start that was ended stays a failure, whatever status the launcher then returned.
+      if (stopped === undefined && code === 0) finish(undefined);
+      else finish([stopped, stderr.trim()].filter(Boolean).join(' ') || `${launcher} ensure ended with ${signal ?? code}.`);
+    });
+  });
+  return {done, stop};
+}
+
 async function run(command) {
+  const browser = browserOf(command);
   const child = spawn(command[0], command.slice(1), {detached: true, stdio: ['pipe', 'pipe', 'inherit']});
+  let starting; // the running browser start, if any
   const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({code, signal})));
   let ending = false;
   let requestStop;
@@ -111,6 +187,7 @@ async function run(command) {
     if (ending) return;
     ending = true;
     requestStop();
+    starting?.stop('the connection closed.');
     process.stdin.destroy();
     child.stdin.end();
   }
@@ -120,17 +197,69 @@ async function run(command) {
   process.on('SIGINT', () => { process.exitCode = 130; end(); });
   process.on('SIGTERM', () => { process.exitCode = 143; end(); });
 
+  const reader = frames(process.stdin, CLIENT_FRAME_BYTES);
+  const held = []; // frames read while a browser start ran
+  let heldBytes = 0; // of all of them, also those an earlier start left
+  let reading; // the one outstanding read
+  const read = () => (reading ??= reader.next());
+  async function nextFrame() {
+    if (held.length) {
+      const step = held.shift();
+      heldBytes -= step.value?.length ?? 0;
+      return step;
+    }
+    const step = await read();
+    reading = undefined;
+    return step;
+  }
+  // Waits for the browser, and keeps reading meanwhile so that a closed connection is seen at
+  // once: then the start is ended and its call is never sent.
+  async function awaitBrowser() {
+    const start = startBrowser(browser);
+    starting = start;
+    let finished = false;
+    const done = start.done.then(reason => { finished = true; return reason; });
+    try {
+      while (heldBytes <= CLIENT_FRAME_BYTES && held.length < HELD_FRAMES) {
+        const step = await Promise.race([done.then(() => undefined), read()]);
+        if (step === undefined) break;
+        reading = undefined;
+        held.push(step);
+        if (step.done) { // wins also when the browser became ready at the same moment
+          start.stop('the connection closed.');
+          await done;
+          return {closed: true};
+        }
+        heldBytes += step.value.length;
+        if (finished) break;
+      }
+      return {reason: await done};
+    } finally {
+      if (finished) starting = undefined;
+    }
+  }
+
   const client = (async () => {
     try {
-      for await (const frame of frames(process.stdin, CLIENT_FRAME_BYTES)) {
-        if (ending) break;
+      for (;;) {
+        const {value: frame, done} = await nextFrame();
+        if (done || ending) break;
         const message = parse(frame);
         // A batch is not part of the MCP versions in use: a guarded call inside one ends the connection.
-        if (Array.isArray(message) && message.some(guardedCall)) throw new Error('batched guarded call');
-        const verdict = message === undefined ? {forward: undefined} : inspect(message);
+        if (browser.guard && Array.isArray(message) && message.some(guardedCall)) throw new Error('batched guarded call');
+        const verdict = message === undefined || !browser.guard ? {forward: message} : inspect(message);
         if (verdict.reply) await write(process.stdout, JSON.stringify(verdict.reply) + '\n');
         else if (!verdict.drop) {
-          const changed = verdict.forward !== message || guardedCall(message);
+          if (browser.launcher && toolCall(message)) {
+            const {closed: gone, reason} = await awaitBrowser();
+            if (gone || ending) break;
+            if (reason !== undefined) {
+              await write(process.stdout, JSON.stringify(toolError(message.id,
+                `The browser on port ${browser.port} is not available, so this call was not sent. ${reason}`)) + '\n');
+              continue;
+            }
+          }
+          const changed = browser.guard && guardedCall(message);
           await write(child.stdin, changed ? Buffer.from(JSON.stringify(verdict.forward) + '\n') : frame);
         }
       }
@@ -160,6 +289,8 @@ async function run(command) {
       await within(closed, 1500);
     }
   }
+  // A browser start that is still running was told to stop; it is gone within its grace time.
+  await starting?.done;
   // The server may have left helpers behind in its group.
   killGroup('SIGTERM');
   await within(Promise.all([client, server]), 1500);

@@ -15,8 +15,9 @@
     },
     "chrome-devtools-headless": {
       "type": "stdio",
-      "command": "npx",
+      "command": "ae-browser-watch-guard",
       "args": [
+        "npx",
         "-y",
         "chrome-devtools-mcp@1.8.0",
         "--browser-url=http://127.0.0.1:9223",

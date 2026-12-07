@@ -83,7 +83,12 @@ with tempfile.TemporaryDirectory(prefix='chrome-mcp-') as scratch:
     local_bin = home / '.local/bin'
     local_bin.mkdir(parents=True)
     for entry in (root / 'bin').iterdir():
-        (local_bin / entry.name).symlink_to(entry.resolve())
+        if entry.name not in ('chrome-automation', 'chrome-headless'):
+            (local_bin / entry.name).symlink_to(entry.resolve())
+    # The guard starts the browser on demand; here both launchers report it as running.
+    for launcher in ('chrome-automation', 'chrome-headless'):
+        (local_bin / launcher).write_text('#!/bin/sh\nexit 0\n')
+        (local_bin / launcher).chmod(0o700)
     npx = local_bin / 'npx'
     npx.write_text(stub)
     npx.chmod(0o700)

@@ -58,7 +58,8 @@
     # under its second name: bin/chrome-headless is a symlink to it).
     ~/.local/bin/chrome-automation: bin/chrome-automation
     ~/.local/bin/chrome-headless: bin/chrome-headless
-    # Stdio guard in front of the chrome-devtools MCP server of the watch browser.
+    # Stdio guard in front of the chrome-devtools MCP servers: starts their browser on the
+    # first tool call and keeps the watch browser from being raised.
     ~/.local/bin/ae-browser-watch-guard: bin/ae-browser-watch-guard
     # Job count for parallel test/build runs from the CPU free right now.
     ~/.local/bin/jobs-budget: bin/jobs-budget
