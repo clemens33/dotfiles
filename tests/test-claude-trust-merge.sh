@@ -394,13 +394,16 @@ installer_wires_trust_merge() {
         "$1" &&
         grep -Fqx \
             '    - command: scripts/claude-trust-merge.sh "$HOME/.claude-p/.claude.json" claude/trusted-paths.txt' \
+            "$1" &&
+        grep -Fqx \
+            '    - command: scripts/claude-trust-merge.sh "$HOME/.claude-m/.claude.json" claude/trusted-paths.txt' \
             "$1"
 }
 check 'Dotbot install merges the tracked list into all identities' \
     installer_wires_trust_merge "$INSTALL"
 
 installer_wiring_negative_control() {
-    for identity in '.claude.json' '.claude-p/.claude.json'; do
+    for identity in '.claude.json' '.claude-p/.claude.json' '.claude-m/.claude.json'; do
         awk -v needle='scripts/claude-trust-merge.sh "$HOME/'"$identity"'"' \
             'index($0, needle) == 0' "$INSTALL" >"$TMP_ROOT/install-without-trust.yaml"
         if installer_wires_trust_merge "$TMP_ROOT/install-without-trust.yaml"; then

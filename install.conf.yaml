@@ -133,8 +133,8 @@
       create: true
       force: true
 
-# Additional Claude Code identity (`claude-p` fish function
-# sets CLAUDE_CONFIG_DIR) — isolated login per config dir (macOS: own Keychain
+# Additional Claude Code identities (`claude-p` and `claude-m` fish functions
+# set CLAUDE_CONFIG_DIR) — isolated login per config dir (macOS: own Keychain
 # entry keyed off the dir path; Linux: per-identity .credentials.json) while
 # sharing all config with ~/.claude.
 # skills/agents dir symlinks + MCP merge happen in the shell block below
@@ -146,11 +146,18 @@
 # .claude.json, settings.local.json, projects/, history.
 - create:
     - ~/.claude-p
+    - ~/.claude-m
 - link:
     ~/.claude-p/statusline.sh:
       path: claude/statusline.sh
       force: true
     ~/.claude-p/hooks/timestamp-display.sh:
+      path: claude/hooks/timestamp-display.sh
+      force: true
+    ~/.claude-m/statusline.sh:
+      path: claude/statusline.sh
+      force: true
+    ~/.claude-m/hooks/timestamp-display.sh:
       path: claude/hooks/timestamp-display.sh
       force: true
 
@@ -224,7 +231,7 @@
     # overlay pass runs this again once ~/.claude-mic exists. Runtime changes to
     # a profile's settings.json are replaced; the script warns with the key paths.
     - command: scripts/render-claude-settings.sh
-      description: Rendering claude-p/claude-mic settings (claude/settings.json + contract exclude)
+      description: Rendering claude-p/claude-m/claude-mic settings (claude/settings.json + contract exclude)
       stdout: true
       stderr: true
     # Migration (2026-08-11): codex features.shell_snapshot dumped the inherited
@@ -359,6 +366,20 @@
       description: Merging MCP servers into claude-p
     - command: scripts/claude-trust-merge.sh "$HOME/.claude-p/.claude.json" claude/trusted-paths.txt
       description: Pre-accepting folder trust (claude-p)
+    # claude-m identity: same three steps as claude-p, and no agents link for
+    # the same reason.
+    - command: |
+        dst="$HOME/.claude-m/skills"
+        if [ -e "$dst" ] && [ ! -L "$dst" ]; then
+          echo "WARN: $dst exists and is not a symlink — resolve manually"
+        else
+          ln -sfn "$HOME/.claude/skills" "$dst"
+        fi
+      description: claude-m skills link
+    - command: scripts/mcp-merge.sh "$HOME/.claude-m/.claude.json" claude/mcpServers.json
+      description: Merging MCP servers into claude-m
+    - command: scripts/claude-trust-merge.sh "$HOME/.claude-m/.claude.json" claude/trusted-paths.txt
+      description: Pre-accepting folder trust (claude-m)
     # agy never read ~/.gemini/antigravity-cli/AGENTS.md — its global root is
     # ~/.gemini/config/. Remove the retired symlink once; everything else in
     # that vendor state directory is left alone.

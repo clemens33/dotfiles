@@ -184,7 +184,7 @@ contract:
     trap 'rm -rf "$tmp"' EXIT HUP INT TERM
     # 1. self-test: render into every identity of a throwaway HOME, then --check must be clean
     h="$tmp/home"
-    mkdir -p "$h/.claude" "$h/.claude-p" "$h/.claude-mic" "$h/.codex" "$h/.config/opencode" "$h/.gemini/config" "$h/.copilot"
+    mkdir -p "$h/.claude" "$h/.claude-p" "$h/.claude-m" "$h/.claude-mic" "$h/.codex" "$h/.config/opencode" "$h/.gemini/config" "$h/.copilot"
     if env HOME="$h" COPILOT_HOME="$h/.copilot" scripts/render-contract.sh >"$tmp/render" 2>&1 \
         && env HOME="$h" COPILOT_HOME="$h/.copilot" scripts/render-contract.sh --check >"$tmp/selfcheck" 2>&1; then
         ok "contract renders from current sources ($(tail -n 1 "$tmp/selfcheck"))"
@@ -241,7 +241,7 @@ contract:
     else
         bad "installed-contract" "render-contract.sh exit $rc"; sed 's/^/        /' "$tmp/real"
     fi
-    # 3. claude-p/claude-mic settings carry the claudeMdExcludes entry that keeps the contract loading once. Same two steps:
+    # 3. claude-p/claude-m/claude-mic settings carry the claudeMdExcludes entry that keeps the contract loading once. Same two steps:
     #    render into the throwaway HOME, then compare the really installed files (read-only). A symlink to this repository's
     #    claude/settings.json is the state before the first ./install of the renderer: SKIP. A stale regular file or a foreign
     #    symlink is FAIL, with the differing key paths.
@@ -255,7 +255,7 @@ contract:
     summary=$(tail -n 1 "$tmp/sreal")
     if [ "$rc" -eq 0 ]; then
         case "$summary" in
-            'settings: 0 up to date,'*) skip "installed-settings" "optional: no claude-p/claude-mic identity found; nothing to compare" ;;
+            'settings: 0 up to date,'*) skip "installed-settings" "optional: no claude-p/claude-m/claude-mic identity found; nothing to compare" ;;
             *) ok "installed profile settings ($summary)" ;;
         esac
     elif [ "$rc" -eq 1 ]; then

@@ -32,8 +32,8 @@ overlay is present, into each harness's global instruction file.
   --check   List targets whose content is out of date, exit 1. Writes nothing.
 
 A target is skipped when its identity directory does not exist: this script never
-creates one. ./install provisions ~/.claude-p (public pass) and ~/.claude-mic
-(private overlay pass), so a public-only clone simply has no ~/.claude-mic.
+creates one. ./install provisions ~/.claude-p and ~/.claude-m (public pass) and
+~/.claude-mic (private overlay pass), so a public-only clone simply has no ~/.claude-mic.
 EOF
 }
 
@@ -61,13 +61,14 @@ fi
 
 # identity directory | target file. The identity dir gate mirrors what the
 # retired link entries did: install.conf.yaml creates ~/.claude, ~/.claude-p,
-# ~/.codex, ~/.config/opencode and ~/.gemini/config, and the overlay
+# ~/.claude-m, ~/.codex, ~/.config/opencode and ~/.gemini/config, and the overlay
 # creates ~/.claude-mic. A machine without the overlay must not grow a
 # ~/.claude-mic: the target then reports skipped by design.
 targets() {
     cat <<EOF
 $HOME/.claude|$HOME/.claude/CLAUDE.md
 $HOME/.claude-p|$HOME/.claude-p/CLAUDE.md
+$HOME/.claude-m|$HOME/.claude-m/CLAUDE.md
 $HOME/.claude-mic|$HOME/.claude-mic/CLAUDE.md
 $HOME/.codex|$HOME/.codex/AGENTS.md
 $HOME/.config/opencode|$HOME/.config/opencode/AGENTS.md

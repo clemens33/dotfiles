@@ -78,7 +78,7 @@ Requirements:
 | Git | `gitconfig` | `~/.gitconfig` |
 | Vim | `vimrc` | `~/.vimrc` |
 | Bash aliases | `bash_aliases` | `~/.bash_aliases` |
-| Claude Code | `claude/settings.json`, `claude/mcpServers.json` | `~/.claude/`; `~/.claude-p/` and `~/.claude-mic/` get a rendered `settings.json` (see below) |
+| Claude Code | `claude/settings.json`, `claude/mcpServers.json` | `~/.claude/`; `~/.claude-p/`, `~/.claude-m/` and `~/.claude-mic/` get a rendered `settings.json` (see below) |
 | Browser MCP servers (opt-in) | `claude/browser-mcp.json` | `~/.config/ae/browser-mcp.json` (symlink; see [Browser MCP servers](#browser-mcp-servers-off-by-default)) |
 | Rust language server (opt-in) | `claude/rust-lsp.settings.json` | `~/.config/ae/rust-lsp.settings.json` (symlink; see [Rust language server](#rust-language-server-off-by-default)) |
 | GitHub Copilot CLI | Native settings command + rendered instructions + merged MCP; auth/preferences remain CLI-owned | `${COPILOT_HOME:-~/.copilot}/` |
@@ -121,14 +121,14 @@ writes the result as a **regular file** into every harness identity:
 ```
 ~/.claude/CLAUDE.md       ~/.codex/AGENTS.md
 ~/.claude-p/CLAUDE.md     ~/.config/opencode/AGENTS.md
-~/.claude-mic/CLAUDE.md   ~/.gemini/config/plugins/dotfiles/rules/AGENTS.md
-~/.copilot/copilot-instructions.md
+~/.claude-m/CLAUDE.md     ~/.gemini/config/plugins/dotfiles/rules/AGENTS.md
+~/.claude-mic/CLAUDE.md   ~/.copilot/copilot-instructions.md
 ```
 
 `./install` runs the renderer; nothing links to `shared/AGENTS.md` any more. The
 renderer creates no identity of its own — it skips any whose directory is
 missing. `./install` is what provisions them: the public pass creates
-`~/.claude-p` and `${COPILOT_HOME:-$HOME/.copilot}`, the private overlay's pass creates `~/.claude-mic`. So
+`~/.claude-p`, `~/.claude-m` and `${COPILOT_HOME:-$HOME/.copilot}`, the private overlay's pass creates `~/.claude-mic`. So
 a public-only clone has no `~/.claude-mic`, and the renderer simply skips it.
 
 Concatenation rather than a second file, because it is the only portable
@@ -142,7 +142,7 @@ org half ships inside the file each tool already loads.
   private overlay's Dotbot pass runs the renderer a second time on purpose:
   `~/.claude-mic` is created *in* that pass, so only the second call can reach
   it. Do not "tidy" that duplicate away — a clean machine would then need two
-  `./install` runs. Re-rendering the other six targets is a no-op.
+  `./install` runs. Re-rendering the other seven targets is a no-op.
 - **Check for drift**: `scripts/render-contract.sh --check` lists stale targets,
   exits 1, and writes nothing. The daily harness updater runs it as its
   `contract` step and only reports — it never re-renders behind your back.
@@ -153,15 +153,15 @@ org half ships inside the file each tool already loads.
 - **Grok is unchanged**: `grok/AGENTS.md` → `~/.grok/AGENTS.md` stays a symlink
   because of grok's 10k-char rules cap, and grok picks the full contract up
   through its Claude-compatible read of `~/.claude/CLAUDE.md`.
-- **Profile settings are rendered too** (`claude-p`, `claude-mic`). Claude Code
+- **Profile settings are rendered too** (`claude-p`, `claude-m`, `claude-mic`). Claude Code
   loads `~/.claude/CLAUDE.md` as the ancestor project file of `$HOME`, so a
   profile session would load the contract twice. `scripts/render-claude-settings.sh`
-  writes `~/.claude-p/settings.json` and `~/.claude-mic/settings.json` as regular
+  writes `settings.json` in `~/.claude-p`, `~/.claude-m` and `~/.claude-mic` as regular
   files: `claude/settings.json` plus a `claudeMdExcludes` entry for that one path.
   A setting for one profile only goes into an overlay,
   `claude/settings.<profile>.json`, which is merged over the source for that
   profile (objects merge, other values replace). `claude/settings.claude-mic.json`
-  sets `model: fable` there, while plain `claude` and `claude-p` keep the source model.
+  sets `model: fable` there, while plain `claude`, `claude-p` and `claude-m` keep the source model.
   Claude Code reads the file from `$CLAUDE_CONFIG_DIR`, so it covers every launcher,
   including `ae`, which bypasses the fish functions. Plain `~/.claude/settings.json`
   stays a symlink. The exclude would drop the contract from plain `claude`, where `~/.claude/CLAUDE.md` is the user memory.
@@ -391,7 +391,7 @@ the Vela volume) and drop the `open-design` links from `install.conf.yaml`.
 `chrome-devtools` and `playwright` start no process unless a seat opts in
 (2026-11-09: dozens of idle `chrome-devtools-mcp` and `playwright-mcp` processes
 and an `npx` registry check at every agent start). `./install` removes a stale
-user-level `chrome-devtools` from the three Claude homes, Muse, Copilot and
+user-level `chrome-devtools` from every provisioned Claude home, Muse, Copilot and
 Antigravity, and links `claude/browser-mcp.json` to
 `~/.config/ae/browser-mcp.json`. That file pins Chrome DevTools at
 `chrome-devtools-mcp@1.8.0` (with `--no-usage-statistics --no-performance-crux`)
@@ -697,7 +697,7 @@ with the port, as before; `chrome-headless`, `headless`, `visible`, `dock`, `sig
 `stop` and `status` are macOS only.
 
 Playwright is also off where a project `.mcp.json` declares it: `claude/settings.json`
-sets `disabledMcpjsonServers: ["playwright"]` for all three Claude homes. The
+sets `disabledMcpjsonServers: ["playwright"]` for every Claude home. The
 assistant repo's `.mcp.json` stays as it is. The ae profiles `sonnet55x-web`,
 `sonnet55x-p-web` and `opus55h-mic-web` (every server in the file, through `--mcp-config`)
 and `sol62h-web` (chrome-devtools only, through `-c`) opt in at spawn; they
@@ -805,10 +805,10 @@ example uses the macOS cache from Playwright MCP 0.0.84.
 #### Rust language server: off by default
 
 The `rust-analyzer-lsp@claude-plugins-official` plugin stays installed but is
-off in all three Claude homes (2026-11-10: every Claude agent that touched a Rust
+off in every Claude home (2026-11-10: every Claude agent that touched a Rust
 repo started its own `rust-analyzer`, two of them at 96 % and 85 % CPU).
 `claude/settings.json` sets the plugin to `false`. `./install` renders that value
-into `~/.claude-p/settings.json` and `~/.claude-mic/settings.json`, replacing a
+into `settings.json` in `~/.claude-p`, `~/.claude-m` and `~/.claude-mic`, replacing a
 runtime toggle there (the overwrite rule above), and `~/.claude/settings.json`
 is a link to the same file. The change reaches new sessions only: a running
 `rust-analyzer` keeps running until its session ends.
@@ -863,8 +863,8 @@ scripts/harness-update.sh --only settings
 ```
 
 `contract` is a step, not a CLI: it runs `render-contract.sh --check` and names
-any target that no longer matches. `settings` does the same for the claude-p and
-claude-mic profile settings with `render-claude-settings.sh --check`; a legacy
+any target that no longer matches. `settings` does the same for the claude-p,
+claude-m and claude-mic profile settings with `render-claude-settings.sh --check`; a legacy
 symlink alone reports `SKIP`. Neither renders — `./install` does that.
 
 `ae` is excluded by default because session glue is version-pinned. Its
