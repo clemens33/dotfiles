@@ -1,7 +1,8 @@
 #!/bin/sh
 # Render claude/settings.json into the settings of the extra Claude Code profiles.
 #
-# Why: claude-p and claude-mic (CLAUDE_CONFIG_DIR=~/.claude-p, ~/.claude-mic) load
+# Why: claude-p, claude-m and claude-mic (CLAUDE_CONFIG_DIR=~/.claude-p, ~/.claude-m,
+# ~/.claude-mic) load
 # their own rendered contract as user memory AND, walking up from any cwd under
 # $HOME, ~/.claude/CLAUDE.md as the ancestor project file of $HOME. That is the
 # same contract twice per session. A profile therefore excludes that one path
@@ -38,8 +39,8 @@ usage() {
 Usage: scripts/render-claude-settings.sh [--check]
 
 Renders claude/settings.json plus claudeMdExcludes for ~/.claude/CLAUDE.md into
-~/.claude-p/settings.json and ~/.claude-mic/settings.json, so a profile session
-loads the contract once.
+~/.claude-p/settings.json, ~/.claude-m/settings.json and
+~/.claude-mic/settings.json, so a profile session loads the contract once.
 
   --check   Report targets that are out of date, exit 1. Writes nothing.
             "legacy <path>": a symlink to this repo's claude/settings.json
@@ -85,11 +86,12 @@ if ! jq -e 'type == "object"' "$SOURCE" >/dev/null 2>&1; then
 fi
 
 # identity directory | target file. The identity gate matches render-contract.sh:
-# ./install creates ~/.claude-p (public pass) and the overlay creates ~/.claude-mic,
-# so a machine without the overlay simply has no second profile to render.
+# ./install creates ~/.claude-p and ~/.claude-m (public pass) and the overlay creates
+# ~/.claude-mic, so a machine without the overlay simply skips that profile.
 targets() {
     cat <<EOF
 $HOME/.claude-p|$HOME/.claude-p/settings.json
+$HOME/.claude-m|$HOME/.claude-m/settings.json
 $HOME/.claude-mic|$HOME/.claude-mic/settings.json
 EOF
 }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests for scripts/render-claude-settings.sh.
 #
-# Requirement under test: in claude-p and claude-mic sessions the contract must
+# Requirement under test: in claude-p, claude-m and claude-mic sessions the contract must
 # load once. Claude Code also loads ~/.claude/CLAUDE.md as the ancestor project
 # file of $HOME, next to the profile's own copy, so the profile homes exclude
 # that one path through claudeMdExcludes. ~/.claude/settings.json is shared with
@@ -121,12 +121,12 @@ json_is() {
 # 1. Install on the legacy state: symlinks become rendered regular files
 # ---------------------------------------------------------------------------
 make_root a
-make_home h1 .claude .claude-p .claude-mic
-legacy_links a h1 .claude .claude-p .claude-mic
+make_home h1 .claude .claude-p .claude-m .claude-mic
+legacy_links a h1 .claude .claude-p .claude-m .claude-mic
 src_before=$(sha256 "$TMP_ROOT/a/claude/settings.json")
 render a h1 >"$TMP_ROOT/out1" 2>"$TMP_ROOT/err1" || bad "render exited non-zero"
 
-for id in .claude-p .claude-mic; do
+for id in .claude-p .claude-m .claude-mic; do
     t=$TMP_ROOT/h1/$id/settings.json
     check "$id/settings.json is a regular file, not a symlink" test -f "$t" -a ! -L "$t"
     check "$id/settings.json excludes exactly the HOME contract path" \
@@ -140,7 +140,7 @@ check 'plain ~/.claude/settings.json is still a symlink to the source' \
     test "$(readlink "$TMP_ROOT/h1/.claude/settings.json")" = "$TMP_ROOT/a/claude/settings.json"
 check 'plain ~/.claude has no exclude (the contract is its user memory)' \
     not_contains "$TMP_ROOT/a/claude/settings.json" claudeMdExcludes
-check 'summary reports two renders' contains "$TMP_ROOT/out1" 'settings: 2 rendered'
+check 'summary reports three renders' contains "$TMP_ROOT/out1" 'settings: 3 rendered'
 
 # ---------------------------------------------------------------------------
 # 2. The excluded path is the one render-contract.sh writes for plain claude
@@ -292,10 +292,11 @@ check 'install never wrote through into the other repository' \
 # 5. Identity gating: an absent identity is skipped, never created
 # ---------------------------------------------------------------------------
 make_home h4 .claude .claude-p
-render a h4 >"$TMP_ROOT/out5" 2>&1 || bad "render without .claude-mic exited non-zero"
+render a h4 >"$TMP_ROOT/out5" 2>&1 || bad "render without .claude-m and .claude-mic exited non-zero"
+check 'absent ~/.claude-m is not created' test ! -e "$TMP_ROOT/h4/.claude-m"
 check 'absent ~/.claude-mic is not created' test ! -e "$TMP_ROOT/h4/.claude-mic"
 check 'present ~/.claude-p is rendered' test -f "$TMP_ROOT/h4/.claude-p/settings.json"
-check 'summary counts the skipped identity' contains "$TMP_ROOT/out5" '1 skipped'
+check 'summary counts the skipped identities' contains "$TMP_ROOT/out5" '2 skipped'
 check '--check passes with the identity absent' render_quiet a h4 --check
 
 # ---------------------------------------------------------------------------
@@ -356,6 +357,8 @@ check 'HOME with spaces: exclude path keeps the space' \
 tilde='~'
 check 'install.conf.yaml no longer symlinks ~/.claude-p/settings.json' \
     not_contains "$ROOT/install.conf.yaml" "$tilde/.claude-p/settings.json:"
+check 'install.conf.yaml does not symlink ~/.claude-m/settings.json' \
+    not_contains "$ROOT/install.conf.yaml" "$tilde/.claude-m/settings.json:"
 check 'install.conf.yaml renders the profile settings' \
     contains "$ROOT/install.conf.yaml" 'scripts/render-claude-settings.sh'
 check 'install.conf.yaml keeps the plain ~/.claude/settings.json symlink' \
@@ -375,13 +378,13 @@ check 'tracked claude/settings.json defines no context-mode marketplace' \
 mkdir -p "$TMP_ROOT/real/scripts" "$TMP_ROOT/real/claude"
 ln -s "$SCRIPT" "$TMP_ROOT/real/scripts/render-claude-settings.sh"
 cp "$ROOT/claude/settings.json" "$TMP_ROOT/real/claude/settings.json"
-make_home h10 .claude .claude-p .claude-mic
-for id in .claude-p .claude-mic; do
+make_home h10 .claude .claude-p .claude-m .claude-mic
+for id in .claude-p .claude-m .claude-mic; do
     jq '.enabledPlugins["context-mode@context-mode"] = true' "$TMP_ROOT/real/claude/settings.json" \
         >"$TMP_ROOT/h10/$id/settings.json"
 done
 render real h10 >/dev/null 2>&1 || bad "render of the tracked settings exited non-zero"
-for id in .claude-p .claude-mic; do
+for id in .claude-p .claude-m .claude-mic; do
     check "$id: a stale context-mode plugin key is removed by the render" \
         json_is "$TMP_ROOT/h10/$id/settings.json" '(.enabledPlugins // {}) | has("context-mode@context-mode") | not'
     check "$id: the other plugin keys survive the render, with rust-analyzer-lsp off by default" \

@@ -103,10 +103,12 @@ check 'bin/chrome-automation is executable' test -x "$ROOT/bin/chrome-automation
 
 check 'claude/settings.json disables the .mcp.json playwright server' \
     jq_true "$SETTINGS" '(.disabledMcpjsonServers // []) | index("playwright") != null'
-mkdir -p "$HOME_DIR/.claude-p" "$HOME_DIR/.claude-mic"
+mkdir -p "$HOME_DIR/.claude-p" "$HOME_DIR/.claude-m" "$HOME_DIR/.claude-mic"
 HOME=$HOME_DIR sh "$ROOT/scripts/render-claude-settings.sh" >/dev/null 2>&1 || true
 check 'rendered claude-p settings keep disabledMcpjsonServers' \
     jq_true "$HOME_DIR/.claude-p/settings.json" '(.disabledMcpjsonServers // []) | index("playwright") != null'
+check 'rendered claude-m settings keep disabledMcpjsonServers' \
+    jq_true "$HOME_DIR/.claude-m/settings.json" '(.disabledMcpjsonServers // []) | index("playwright") != null'
 check 'rendered claude-mic settings keep disabledMcpjsonServers' \
     jq_true "$HOME_DIR/.claude-mic/settings.json" '(.disabledMcpjsonServers // []) | index("playwright") != null'
 
