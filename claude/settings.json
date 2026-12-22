@@ -47,6 +47,12 @@
     },
     "claude-opus-5-5": {
       "effortLevel": "high"
+    },
+    "claude-opus-5-6": {
+      "effortLevel": "high"
+    },
+    "claude-sonnet-5-6": {
+      "effortLevel": "high"
     }
   },
   "autoCompactWindow": 400000,
@@ -58,14 +64,14 @@
   "autoMemoryEnabled": true,
   "skipDangerousModePermissionPrompt": true,
   "theme": "dark",
-  "switchModelsOnFlag": false,
+  "switchModelsOnFlag": true,
   "agentPushNotifEnabled": true,
   "voiceEnabled": true,
   "//autoCompactWindow": "400000 (was 500000, 2026-09-11): the effective context window auto-compaction is measured against; it can only lower the model's real window, never raise it. Installed CC 2.1.268 fires at that window minus a ~13k reserve (~387k here), earlier still when the precompute buffer applies. Smaller steady-state working set means less cached context re-sent per turn — a deliberate cost/quota trade-off, not a guaranteed saving, since more compactions also means more summaries. Roll back to 500000 if continuity regresses. CLAUDE_CODE_AUTO_COMPACT_WINDOW overrides this key; CLAUDE_AUTOCOMPACT_PCT_OVERRIDE (1-100) is supported but deliberately unset so one knob controls the threshold. Compaction fidelity is tuned in shared/AGENTS.md (`## Compact instructions`), rendered into ~/.claude/CLAUDE.md.",
   "//enabledPlugins": "rust-analyzer-lsp (2026-11-10): installed but OFF by default, because every Claude agent that touched a Rust repo started its own rust-analyzer (two at 96 % and 85 % CPU on one checkout). A seat that wants Rust language-server diagnostics opts in with `claude --settings=$HOME/.config/ae/rust-lsp.settings.json` (claude/rust-lsp.settings.json; README \"Rust language server: off by default\"). Do not uninstall the plugin: the opt-in only flips this key.",
   "//disabledMcpjsonServers": "playwright (2026-11-09): a project .mcp.json that declares the Playwright MCP server (the assistant repo does) is OFF by default, because every seat that started it kept a browser MCP process alive. Verified in Claude Code 2.1.319 with stub servers (.local/mcp-browser/proof): this user-scope key wins over enableAllProjectMcpServers above, and it does NOT filter a same-named server given by `claude --mcp-config`. A seat opts in with `claude --mcp-config=$HOME/.config/ae/browser-mcp.json` (pinned chrome-devtools and playwright; ae profiles *-web; README \"Browser MCP servers: off by default\").",
   "//hooks": "MessageDisplay prepends [HH:MM] to each assistant message — display-only (screen), zero tokens, transcript untouched.",
-  "//switchModelsOnFlag": "false = do NOT auto-switch on a flagged request. Pause with choice (switch, or edit+retry) instead of silent switch. Same as /config -> Model & output -> 'Switch models when a message is flagged' off. (Fable-5.1-era routing was biology -> Opus 5, cyber -> Opus 4.8; Opus-5.5-era targets unverified 2026-09-22).",
-  "//model": "opus[1m] = alias `opus` -> latest Opus = Opus 5.5 (`claude-opus-5-5`) since CC 2.1.280 (was Opus 5); pin the full ID if determinism matters. 1M native, 128K max output — `[1m]` redundant but documented; CLI wrote this form on /model opus (observed 2026-09-22). $4/$20 (cache read $0.20). Default Opus model on current CC — explicit choice of the tier. Fable 5.1 (credit-billed $10/$50) via `/model fable` when max capability matters. Requires CC >= 2.1.280. Verified 2026-09-22 (Anthropic Opus 5.5 overview + CC CHANGELOG).",
-  "//effort": "`high` = unchanged interactive policy (Opus 5.5 vendor default is medium; Tier A: 'The default effort is `medium`... Set `effort` explicitly and re-run your sweep', 'Start at medium, the default' — no coding-specific level prescribed, so high stands; note 5.5 thinks more per turn than 5 at the same setting). Escalate per task: `/effort xhigh`, `claude --effort xhigh`, `ultrathink`; `max` is session-only unless `CLAUDE_CODE_EFFORT_LEVEL`. Per-model override: `modelSettings.<id>.effortLevel`. fastMode deliberately UNSET: 5.5 fast mode is a Claude-API-only research preview (`speed: \"fast\"`, `fast-mode-2026-02-01`); CC `/fast` behavior on a 5.5 session unverified 2026-09-22. `alwaysThinkingEnabled` inert here (thinking always on, non-disablable on Opus 5.5) — kept for Opus 4.8 fallback sessions."
+  "//switchModelsOnFlag": "true (Clemens 2026-12-22, was false): on a safeguard-classifier flag Claude Code switches to the fallback model automatically instead of pausing, so an unattended seat keeps working; the session then stays on the fallback model until `/model`. Same as /config -> Model & output -> 'Switch models when a message is flagged' on. 5.6 targets (https://code.claude.com/docs/en/model-config.md, 2026-12-22): Opus 5.6 cryptanalysis/frontier_llm -> Opus 5.5, cyber -> Opus 4.8, bio -> Opus 5; Sonnet 5.6 bio/cryptanalysis -> Sonnet 5.5, cyber/frontier_llm -> Sonnet 5. The 5.6 classifiers launched strict (day-1 false positives reported), hence auto-switch over a pause.",
+  "//model": "alias `opus` -> latest Opus = Opus 5.6 (`claude-opus-5-6`) since CC 2.1.354 (was Opus 5.5 since CC 2.1.280); pin the full ID if determinism matters. 1M context, 128K max output. $4/$20 per MTok (unchanged from 5.5). Opus 5.6 requires 30-day data retention unless the org is ZDR-eligible. Fable 5.2 via `/model fable` when max capability matters. Opus 5.5 stays available (`/model claude-opus-5-5`, retirement not before 2027-09). Verified 2026-12-22 (Anthropic Opus 5.6 overview + CC model-config docs).",
+  "//effort": "`high` = interactive policy, never below high (Clemens 2026-12-22). Opus 5.5/5.6 and Sonnet 5.6 vendor default is medium, and CC ignores the top-level effortLevel in user settings for 5.5+ models (CC model-config docs), so `modelSettings.<id>.effortLevel` carries `high` per model; a stored 5.5 effort does not carry over to 5.6. The top-level key stays for older models. Escalate per task: `/effort xhigh`, `claude --effort xhigh`, `ultrathink`; `max` is session-only unless `CLAUDE_CODE_EFFORT_LEVEL`. fastMode deliberately UNSET. `alwaysThinkingEnabled` inert on 5.5+ (adaptive thinking always on) — kept for Opus 4.8 fallback sessions."
 }
