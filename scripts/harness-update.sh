@@ -32,8 +32,8 @@ Tools: claude, codex, agy, grok, opencode, muse, copilot, ae, contract, settings
   --include-ae  Include ae; updates require an explicit AE_VERSION pin
 
 contract is not a CLI: it reports harness instruction files that no longer match
-the rendered contract. settings does the same for the claude-p and claude-mic
-profile settings. Neither renders — run ./install for that.
+the rendered contract. settings does the same for the claude-p, claude-m and
+claude-mic profile settings. Neither renders — run ./install for that.
 
 Each tool has a 300-second deadline (HARNESS_UPDATE_TIMEOUT_SECONDS overrides it).
 EOF
@@ -930,7 +930,7 @@ process_contract() {
   esac
 }
 
-# Drift only — claude-p/claude-mic settings are rendered by ./install. Exit 1
+# Drift only — claude-p/claude-m/claude-mic settings are rendered by ./install. Exit 1
 # from the renderer's --check means stale and/or legacy targets: stale is drift,
 # a legacy symlink alone is the state before the first install (SKIP).
 process_settings() {

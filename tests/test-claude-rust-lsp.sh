@@ -61,13 +61,13 @@ check 'claude/rust-lsp.settings.json is exactly the one enabledPlugins entry, tr
 
 # --- 3. both extra Claude homes are rendered with the plugin off ------------------
 
-mkdir -p "$HOME_DIR/.claude-p" "$HOME_DIR/.claude-mic"
+mkdir -p "$HOME_DIR/.claude-p" "$HOME_DIR/.claude-m" "$HOME_DIR/.claude-mic"
 # A stale target from before this change, with the plugin on, is replaced.
-for id in .claude-p .claude-mic; do
+for id in .claude-p .claude-m .claude-mic; do
     jq -n --arg k "$PLUGIN" '{enabledPlugins: {($k): true}, runtime: "stale"}' >"$HOME_DIR/$id/settings.json"
 done
 HOME=$HOME_DIR sh "$ROOT/scripts/render-claude-settings.sh" >/dev/null 2>&1 || bad 'render-claude-settings.sh exited non-zero'
-for id in .claude-p .claude-mic; do
+for id in .claude-p .claude-m .claude-mic; do
     check "rendered $id settings turn the plugin off" \
         jq_true "$HOME_DIR/$id/settings.json" --arg k "$PLUGIN" '.enabledPlugins[$k] == false'
     check "rendered $id settings drop the stale runtime key" \
