@@ -158,14 +158,19 @@ org half ships inside the file each tool already loads.
   profile session would load the contract twice. `scripts/render-claude-settings.sh`
   writes `~/.claude-p/settings.json` and `~/.claude-mic/settings.json` as regular
   files: `claude/settings.json` plus a `claudeMdExcludes` entry for that one path.
+  A setting for one profile only goes into an overlay,
+  `claude/settings.<profile>.json`, which is merged over the source for that
+  profile (objects merge, other values replace). `claude/settings.claude-mic.json`
+  sets `model: fable` there, while plain `claude` and `claude-p` keep the source model.
   Claude Code reads the file from `$CLAUDE_CONFIG_DIR`, so it covers every launcher,
   including `ae`, which bypasses the fish functions. Plain `~/.claude/settings.json`
   stays a symlink. The exclude would drop the contract from plain `claude`, where `~/.claude/CLAUDE.md` is the user memory.
   `./install` overwrites runtime changes made inside a profile (a plugin toggle,
   a model choice) and prints `WARN` with the differing key paths. To keep such a
-  change, promote it into `claude/settings.json` first; `scripts/render-claude-settings.sh --check`
-  and `just contract` show the same diff before you install. An edit to
-  `claude/settings.json` reaches the profiles only after `./install`.
+  change, promote it into `claude/settings.json` or the overlay first;
+  `scripts/render-claude-settings.sh --check` and `just contract` show the same
+  diff before you install. An edit to either file reaches the profiles only after
+  `./install`.
 
 ## GitHub Copilot CLI
 

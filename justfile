@@ -260,7 +260,7 @@ contract:
         esac
     elif [ "$rc" -eq 1 ]; then
         if grep -q '^stale ' "$tmp/sreal"; then
-            bad "installed-settings" "stale; this recipe never repairs, run ./install (a runtime change you want to keep belongs in claude/settings.json first)"
+            bad "installed-settings" "stale; this recipe never repairs, run ./install (a runtime change you want to keep belongs in claude/settings.json first, or in claude/settings.<profile>.json if only that profile may get it)"
             grep -v '^settings: ' "$tmp/sreal" | sed 's/^/        /'
         else
             skip "installed-settings" "legacy symlink, run ./install"

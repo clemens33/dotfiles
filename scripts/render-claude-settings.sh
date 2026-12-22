@@ -10,9 +10,17 @@
 # The setting is read from $CLAUDE_CONFIG_DIR/settings.json, so it covers every
 # launcher: the fish functions, bash, and ae (which sets the variable itself).
 #
-# Sources: claude/settings.json (the one canonical file). Output per profile:
-# the source plus claudeMdExcludes: ["$HOME/.claude/CLAUDE.md"], written as a
-# REGULAR file. A source that already lists excludes keeps them.
+# Sources: claude/settings.json (the one canonical file) and, optionally, one
+# overlay per profile. Output per profile: the source, the overlay merged over
+# it, plus claudeMdExcludes: ["$HOME/.claude/CLAUDE.md"], written as a REGULAR
+# file. A source that already lists excludes keeps them.
+#
+# Overlay: claude/settings.<profile>.json, <profile> = claude-p | claude-mic (the
+# config directory without its dot). It holds what one login wants and plain
+# `claude` must not get (claude-mic: the model). Merge is jq's `*`: objects merge
+# key by key, any other value (arrays included) replaces the source value. A
+# profile without an overlay renders from the source alone. An overlay that is
+# not one JSON object stops the run before anything is written.
 #
 # SAFETY: before this script, every target was a symlink to claude/settings.json.
 # A target is never written through (that would overwrite the canonical file):
@@ -23,10 +31,11 @@
 # plugin toggled, a model chosen) are replaced at install, by decision. Before
 # replacing a file that differs, the script prints WARN and every differing key
 # path (top level and first nested level) so the change can be promoted into
-# claude/settings.json first. --check prints the same diff and writes nothing.
+# claude/settings.json (or the profile's overlay) first. --check prints the same diff and writes nothing.
 #
 # Exit codes: 0 ok | 1 stale or legacy targets (--check) or a failed write
-# | 2 usage error, missing jq or source, invalid source, unresolvable target.
+# | 2 usage error, missing jq or source, invalid source or overlay,
+#     unresolvable target.
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd -P)
@@ -39,7 +48,8 @@ Usage: scripts/render-claude-settings.sh [--check]
 
 Renders claude/settings.json plus claudeMdExcludes for ~/.claude/CLAUDE.md into
 ~/.claude-p/settings.json and ~/.claude-mic/settings.json, so a profile session
-loads the contract once.
+loads the contract once. claude/settings.<profile>.json (claude-p, claude-mic),
+when present, is merged over the source for that profile only.
 
   --check   Report targets that are out of date, exit 1. Writes nothing.
             "legacy <path>": a symlink to this repo's claude/settings.json
@@ -104,11 +114,38 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-rendered=$work_dir/settings.json
-jq --arg p "$EXCLUDE" '
-    (.claudeMdExcludes // []) as $e
-    | .claudeMdExcludes = (if ($e | index($p)) != null then $e else $e + [$p] end)
-' "$SOURCE" >"$rendered"
+# overlay_for <identity dir>: path of that profile's overlay (it need not exist).
+overlay_for() {
+    profile=${1##*/}
+    printf '%s/claude/settings.%s.json\n' "$ROOT" "${profile#.}"
+}
+
+# rendered_for <identity dir>: path of that profile's rendered text.
+rendered_for() {
+    printf '%s/%s.json\n' "$work_dir" "${1##*/}"
+}
+
+# Every profile is rendered before any target is touched, so a broken overlay
+# leaves all profiles as they are.
+while IFS='|' read -r identity target; do
+    [ -n "$target" ] || continue
+    overlay=$(overlay_for "$identity")
+    set -- "$SOURCE"
+    if [ -e "$overlay" ] || [ -L "$overlay" ]; then
+        if ! jq -e -s 'length == 1 and (.[0] | type) == "object"' "$overlay" >/dev/null 2>&1; then
+            printf 'render-claude-settings: overlay is not a JSON object: %s\n' "$overlay" >&2
+            exit 2
+        fi
+        set -- "$SOURCE" "$overlay"
+    fi
+    jq -s --arg p "$EXCLUDE" '
+        reduce .[] as $layer ({}; . * $layer)
+        | (.claudeMdExcludes // []) as $e
+        | .claudeMdExcludes = (if ($e | index($p)) != null then $e else $e + [$p] end)
+    ' "$@" >"$(rendered_for "$identity")"
+done <<EOF
+$(targets)
+EOF
 
 # differing_keys <target>: one "differs: <path>" line per top-level key and per
 # first-nested key whose presence or value differs between the target and the
@@ -170,6 +207,8 @@ while IFS='|' read -r identity target; do
         continue
     fi
 
+    rendered=$(rendered_for "$identity")
+
     # Classify the target: current | legacy | stale (+ detail lines in $detail).
     detail=""
     if [ -L "$target" ]; then
@@ -213,10 +252,13 @@ while IFS='|' read -r identity target; do
     # Install: replace anything that is not the rendered content. A legacy
     # symlink is the expected migration and needs no warning.
     if [ "$state" = stale ] && [ "$detail" != "  missing" ]; then
+        overlay=$(overlay_for "$identity")
+        layers=claude/settings.json
+        [ ! -e "$overlay" ] || layers="$layers, ${overlay#"$ROOT"/}"
         {
-            printf 'WARN: %s differs from claude/settings.json plus the contract exclude; it is replaced.\n' "$target"
+            printf 'WARN: %s differs from %s plus the contract exclude; it is replaced.\n' "$target" "$layers"
             printf '%s\n' "$detail"
-            printf '      Promote a wanted runtime change into %s first.\n' "$SOURCE"
+            printf '      Promote a wanted runtime change into %s or the profile overlay first.\n' "$SOURCE"
         } >&2
     fi
     dir=${target%/*}

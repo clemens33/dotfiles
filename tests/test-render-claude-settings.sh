@@ -388,5 +388,111 @@ for id in .claude-p .claude-mic; do
         json_is "$TMP_ROOT/h10/$id/settings.json" '.enabledPlugins["rust-analyzer-lsp@claude-plugins-official"] == false'
 done
 
+# ---------------------------------------------------------------------------
+# 11. Per-profile overlay: claude/settings.<profile>.json changes only that profile
+# ---------------------------------------------------------------------------
+# A choice that must hold for one login only (claude-mic's model) cannot live in
+# claude/settings.json: plain `claude` shares that file. An overlay for one
+# profile changes that profile; every other target renders as before.
+make_root o
+make_home h12 .claude .claude-p .claude-mic
+legacy_links o h12 .claude
+render o h12 >/dev/null 2>&1 || bad "render before the overlay exited non-zero"
+printf '{"model":"fable","enabledPlugins":{"beta@market":true}}\n' \
+    >"$TMP_ROOT/o/claude/settings.claude-mic.json"
+src_before=$(sha256 "$TMP_ROOT/o/claude/settings.json")
+
+if render o h12 --check >"$TMP_ROOT/out11" 2>&1; then
+    bad '--check ignored a new overlay'
+else
+    ok '--check fails when the overlay is not rendered yet'
+fi
+check '--check marks the overlaid profile stale' contains "$TMP_ROOT/out11" "stale $TMP_ROOT/h12/.claude-mic/settings.json"
+check '--check names the overlaid key' contains "$TMP_ROOT/out11" 'differs: model'
+check '--check keeps the profile without an overlay current' \
+    not_contains "$TMP_ROOT/out11" "stale $TMP_ROOT/h12/.claude-p/settings.json"
+
+render o h12 >"$TMP_ROOT/out11b" 2>"$TMP_ROOT/err11b" || bad "overlay render exited non-zero"
+check 'overlay render writes only the overlaid profile' contains "$TMP_ROOT/out11b" 'settings: 1 rendered, 1 unchanged'
+check 'overlay value wins in its profile' \
+    json_is "$TMP_ROOT/h12/.claude-mic/settings.json" '.model == "fable"'
+check 'overlay merges objects and keeps every other source key and value' \
+    json_is "$TMP_ROOT/h12/.claude-mic/settings.json" \
+    "del(.claudeMdExcludes) == ($FIXTURE | .model = \"fable\" | .enabledPlugins[\"beta@market\"] = true)"
+check 'overlaid profile still excludes the HOME contract path' \
+    json_is "$TMP_ROOT/h12/.claude-mic/settings.json" ".claudeMdExcludes == [\"$TMP_ROOT/h12/.claude/CLAUDE.md\"]"
+check 'overlay never reaches the canonical source' \
+    test "$(sha256 "$TMP_ROOT/o/claude/settings.json")" = "$src_before"
+check 'plain ~/.claude/settings.json still points at the source' \
+    test "$(readlink "$TMP_ROOT/h12/.claude/settings.json")" = "$TMP_ROOT/o/claude/settings.json"
+check '--check is clean after the overlay render' render_quiet o h12 --check
+
+# The source value in an overlaid profile is drift; the overlay value in the
+# other profile is drift too.
+for id in .claude-mic:opus .claude-p:fable; do
+    t=$TMP_ROOT/h12/${id%:*}/settings.json
+    cp "$t" "$TMP_ROOT/keep.json"
+    jq --arg m "${id#*:}" '.model = $m' "$TMP_ROOT/keep.json" >"$t"
+    render o h12 --check >"$TMP_ROOT/out11c" 2>&1 || true
+    check "--check reports ${id%:*} with model ${id#*:} as stale" contains "$TMP_ROOT/out11c" "stale $t"
+    cp "$TMP_ROOT/keep.json" "$t"
+done
+
+# "Renders as before" is pinned by bytes written here by hand, not by a second run
+# of the renderer: the source's keys in source order, two-space indent, the
+# exclude appended. A fresh HOME, so the file is really written.
+make_home h15 .claude-p .claude-mic
+render o h15 >/dev/null 2>&1 || bad "fresh render next to an overlay exited non-zero"
+cat >"$TMP_ROOT/p-expected.json" <<EOF
+{
+  "model": "opus",
+  "permissions": {
+    "deny": [
+      "Bash(rm -rf /)"
+    ],
+    "defaultMode": "bypassPermissions"
+  },
+  "enabledPlugins": {
+    "alpha@market": true,
+    "beta@market": false
+  },
+  "autoMemoryEnabled": true,
+  "claudeMdExcludes": [
+    "$TMP_ROOT/h15/.claude/CLAUDE.md"
+  ]
+}
+EOF
+check 'profile without an overlay has exactly the pre-overlay bytes' \
+    cmp -s "$TMP_ROOT/h15/.claude-p/settings.json" "$TMP_ROOT/p-expected.json"
+
+# A broken overlay is as loud as a broken source, and nothing is written.
+make_home h13 .claude-p .claude-mic
+for bad_overlay in '{ not json' '["model"]' ''; do
+    printf '%s\n' "$bad_overlay" >"$TMP_ROOT/o/claude/settings.claude-mic.json"
+    overlay_rc=0
+    render o h13 >"$TMP_ROOT/out11d" 2>&1 || overlay_rc=$?
+    check "invalid overlay '$bad_overlay' exits 2" test "$overlay_rc" -eq 2
+    check "invalid overlay '$bad_overlay' names the overlay" contains "$TMP_ROOT/out11d" 'settings.claude-mic.json'
+    check "invalid overlay '$bad_overlay' writes no profile" \
+        test ! -e "$TMP_ROOT/h13/.claude-p/settings.json" -a ! -e "$TMP_ROOT/h13/.claude-mic/settings.json"
+done
+
+# ---------------------------------------------------------------------------
+# 12. The tracked settings (2026-12-22): claude-mic runs Fable, plain claude does not
+# ---------------------------------------------------------------------------
+mkdir -p "$TMP_ROOT/tracked/scripts"
+ln -s "$SCRIPT" "$TMP_ROOT/tracked/scripts/render-claude-settings.sh"
+cp -R "$ROOT/claude" "$TMP_ROOT/tracked/claude"
+make_home h14 .claude .claude-p .claude-mic
+render tracked h14 >/dev/null 2>&1 || bad "render of the tracked claude directory exited non-zero"
+check 'tracked claude/settings.json keeps plain claude off fable' \
+    json_is "$ROOT/claude/settings.json" '.model == "opus"'
+check 'tracked claude/settings.json sets Fable 5.2 effort high for every login' \
+    json_is "$ROOT/claude/settings.json" '.modelSettings["claude-fable-5-2"] == {effortLevel: "high"}'
+check 'tracked render: claude-mic runs fable' \
+    json_is "$TMP_ROOT/h14/.claude-mic/settings.json" '.model == "fable"'
+check 'tracked render: claude-p runs opus' \
+    json_is "$TMP_ROOT/h14/.claude-p/settings.json" '.model == "opus"'
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
