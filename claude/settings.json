@@ -14,6 +14,8 @@
   },
   "model": "opus",
   "enableAllProjectMcpServers": true,
+  "enableArtifact": false,
+  "//enableArtifact": "false (2026-12-28, owner decision): agents never publish hosted pages, so the artifact tool and the built-in server claude-artifacts stay off. Measured in Claude Code 2.1.358: the start is 8,500 tokens smaller. No other settings file can turn it on again; remove this line to get artifacts back.",
   "disabledMcpjsonServers": ["playwright"],
   "hooks": {
     "MessageDisplay": [
